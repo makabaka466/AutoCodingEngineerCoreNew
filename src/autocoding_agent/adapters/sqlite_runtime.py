@@ -11,12 +11,14 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
 from autocoding_agent.core.models import AgentEvent, EventType
 from autocoding_agent.core.runtime.models import RunStatus, RuntimeRunRecord
+from autocoding_agent.core.session_history import SessionSummary
 from autocoding_agent.core.state_machine.models import CommandReceipt, TaskState
 
 
@@ -102,6 +104,27 @@ class SQLiteRuntimeDatabase:
                                "requested_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                                "PRIMARY KEY (workflow, task_id))")
             connection.commit()
+
+    def list_project_history(self, project, title_key: str) -> list[SessionSummary]:
+        """只返回列表字段。无稳定项目 ID 的旧任务沿用项目的历史目录匹配规则。"""
+        with closing(self.connect()) as connection:
+            rows = connection.execute(
+                f"""SELECT task_id, json_extract(snapshot_json, ?), state,
+                           json_extract(snapshot_json, '$.status'), created_at,
+                           json_extract(snapshot_json, '$.project') AS project_key,
+                           json_extract(snapshot_json, '$.workspace')
+                    FROM {self.layout.tasks}
+                    WHERE project_key = ? OR project_key IS NULL
+                       OR substr(project_key, 1, 4) <> 'ace-'
+                    ORDER BY updated_at DESC, task_id DESC""",
+                (f"$.{title_key}", project.id),
+            ).fetchall()
+        return [
+            SessionSummary(task_id, title, TaskState(state), status,
+                           datetime.fromisoformat(created))
+            for task_id, title, state, status, created, key, workspace in rows
+            if project.owns(key, workspace)
+        ]
 
     def request_stop(self, task_id: str) -> None:
         """独立事务记录停止意图，不与工作线程争抢会话快照版本。"""

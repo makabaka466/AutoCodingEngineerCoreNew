@@ -287,3 +287,83 @@ def test_sqlserver_drivers_prefer_modern_odbc_driver() -> None:
     )
 
     assert drivers == ["ODBC Driver 17 for SQL Server", "SQL Server"]
+
+
+def procedure(**request):
+    return DataQuery(
+        name="read_rule", purpose="核对实际报错分支", query_kind="procedure_definition",
+        procedure={"schema_name": "dbo", "name": "Demo';", **request},
+    )
+
+
+def test_procedure_pages_are_bound_versioned_and_keep_surrogate_pairs(monkeypatch):
+    from autocoding_agent.services.database.query_execution import query_audit
+
+    body = "a" * 3999 + "𠮷" + "NG功能测试" + "  "
+    encoded = body.encode("utf-16-le")
+    total = len(encoded) // 2
+    connection = FakeConnection()
+
+    def fetchone(cursor):
+        sql, (anchor, start, schema, name, size) = cursor.executions[-1]
+        assert "sys.sql_modules" in sql and "Demo" not in sql and "STRING_SPLIT" not in sql
+        assert (anchor, schema, name, size) == (None, "dbo", "Demo';", 8000)
+        return 47, "2026-12-02", total, None, start, encoded[start * 2:start * 2 + size]
+
+    monkeypatch.setattr(FakeCursor, "fetchone", fetchone)
+    reader = SQLServerDatabaseReader(_config(), connector=lambda *_args, **_kwargs: connection)
+    q = procedure()
+    first = reader.execute(q)
+    meta = first.definition_info
+    assert first.truncated and meta["next_offset"] == 3999 and meta["total_length"] == total
+    following = procedure(offset=meta["next_offset"], revision=meta["revision"])
+    second = reader.execute(following)
+    chunks = [r["definition_chunk"] for r in first.rows + second.rows]
+    assert "".join(chunks) == body and all(len(chunk) <= 500 for chunk in chunks)
+    assert not second.truncated and second.definition_info["end_of_definition"]
+    assert second.definition_info["next_offset"] is None and q.fingerprint != following.fingerprint
+    audit = query_audit(q, first)
+    assert audit["definition_info"] == meta and "aaaaa" not in str(audit)
+
+
+@pytest.mark.parametrize("row,request_args,gap", [
+    (None, {}, "未看到"),
+    ((3, "stamp", None, None, 0, None), {}, "定义不可读"),
+    ((3, "stamp", 20, 0, 0, b""), {"anchor": "现场报错"}, "未找到指定锚点"),
+    ((3, "stamp", 20, None, 2, b""), {"revision": "old", "offset": 2}, "版本已变化"),
+    ((3, "stamp", 20, None, 99, b""), {"revision": "3/stamp/20", "offset": 99}, "超出"),
+])
+def test_procedure_read_distinguishes_visibility_range_and_version(monkeypatch, row, request_args,
+                                                                  gap):
+    monkeypatch.setattr(FakeCursor, "fetchone", lambda self: row)
+    reader = SQLServerDatabaseReader(_config(), connector=lambda *_args, **kwargs: FakeConnection())
+    with pytest.raises(ReadOnlyQueryError, match=gap):
+        reader.execute(procedure(**request_args))
+
+
+def test_procedure_does_not_accept_custom_sql_or_unversioned_continuation():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="自定义 SQL"):
+        DataQuery.model_validate({**procedure().model_dump(), "sql": "select 1"})
+    with pytest.raises(ValidationError, match="续读"):
+        procedure(offset=500)
+
+
+def test_anchor_can_return_the_exact_condition_from_a_long_definition(monkeypatch):
+    connection = FakeConnection()
+    anchor = "NG功能测试/阻抗测试"
+    body = "WHERE IsValid=1 AND TestResult='OK' ELSE " + anchor
+    start = 2500
+
+    def fetchone(cursor):
+        sql, values = cursor.executions[-1]
+        assert anchor not in sql and values[:2] == (anchor, 0)
+        return 4, "stamp", start + len(body), start + 1, start, body.encode("utf-16-le")
+
+    monkeypatch.setattr(FakeCursor, "fetchone", fetchone)
+    reader = SQLServerDatabaseReader(_config(), connector=lambda *_args, **kw: connection)
+    result = reader.execute(procedure(anchor=anchor))
+    assert result.rows[0]["definition_chunk"] == body
+    assert result.definition_info["start_offset"] == start
+    assert result.definition_info["end_of_definition"] and not result.truncated

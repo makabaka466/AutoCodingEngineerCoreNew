@@ -31,6 +31,29 @@ from autocoding_agent.sqlserver_config import (
 
 Connector = Callable[..., Any]
 
+# 使用目录视图与绑定值。按 UTF-16 单元截取有界二进制页，不依赖 STRING_SPLIT 或库的排序规则。
+_PROCEDURE_PAGE = """
+WITH target AS (
+    SELECT p.object_id, p.modify_date, m.definition,
+           CAST(? AS nvarchar(200)) AS anchor_text, CAST(? AS bigint) AS requested_offset
+    FROM sys.procedures AS p
+    JOIN sys.schemas AS s ON s.schema_id = p.schema_id
+    LEFT JOIN sys.sql_modules AS m ON m.object_id = p.object_id
+    WHERE s.name = ? AND p.name = ?
+), located AS (
+    SELECT *, CHARINDEX(anchor_text, definition) AS anchor_pos FROM target
+), windowed AS (
+    SELECT *, CASE WHEN anchor_pos > 0 THEN
+        DATALENGTH(LEFT(definition, anchor_pos - 1)) / 2 - 200 ELSE requested_offset END AS pos
+    FROM located
+)
+SELECT object_id, CONVERT(varchar(30), modify_date, 126), DATALENGTH(definition) / 2,
+       anchor_pos, start_pos,
+       SUBSTRING(CONVERT(varbinary(max), definition), start_pos * 2 + 1, ?)
+FROM windowed
+CROSS APPLY (SELECT CASE WHEN pos < 0 THEN 0 ELSE pos END AS start_pos) AS bounds
+"""
+
 
 def available_sqlserver_drivers(
     supplier: Callable[[], Sequence[str]] = pyodbc.drivers,
@@ -132,6 +155,8 @@ ORDER BY s.name, t.name, c.column_id
         return f"Database dialect: Microsoft SQL Server (T-SQL).\n{rendered}"
 
     def execute(self, query: DataQuery) -> QueryResult:
+        if query.query_kind == "procedure_definition":
+            return self._read_procedure(query)
         validate_read_only_sql(query.sql)
         sql, values = _bind_named_parameters(query.sql, query.parameters)
         row_limit = min(query.max_rows, self.max_rows)
@@ -162,6 +187,55 @@ ORDER BY s.name, t.name, c.column_id
             returned_rows=len(rows),
             truncated=len(raw_rows) > row_limit,
             redacted_columns=sensitive,
+        )
+
+    def _read_procedure(self, query: DataQuery) -> QueryResult:
+        request = query.procedure
+        page_units = 500 * min(query.max_rows, self.max_rows, 8)
+        try:
+            with closing(self._connect()) as connection:
+                connection.timeout = self.query_timeout_seconds
+                cursor = connection.cursor()
+                row = cursor.execute(_PROCEDURE_PAGE, request.anchor, request.offset,
+                                     request.schema_name, request.name, page_units * 2).fetchone()
+        except pyodbc.Error as exc:
+            raise ReadOnlyQueryError(self._safe_error("过程定义目录查询失败", exc)) from exc
+        if not row:
+            raise ReadOnlyQueryError(
+                "此连接未看到指定过程，请核对当前数据库、Schema、过程名及对象可见性。")
+        object_id, modified, total, anchor_pos, start, fragment = row
+        if total is None or fragment is None:
+            raise ReadOnlyQueryError("过程对象可见，但 SQL 定义不可读。请核对 VIEW DEFINITION、"
+                                     "对象加密状态或是否为非 T-SQL 过程。")
+        revision = f"{object_id}/{modified}/{total}"
+        if request.revision and revision != request.revision:
+            raise ReadOnlyQueryError("两次读取间过程版本已变化，请从头或按锚点重新读取。")
+        if request.anchor and not anchor_pos:
+            raise ReadOnlyQueryError("过程定义可读，未找到指定锚点。请换用实际标识或从开头读取。")
+        if start > total:
+            raise ReadOnlyQueryError("读取位置超出过程定义范围，请使用上次返回的 next_offset。")
+        data = bytes(fragment)
+        # 如果页边界恰好位于扩展汉字等代理对中间，把整字符交给下一页。
+        if (start + len(data) // 2 < total
+                and 0xD800 <= int.from_bytes(data[-2:], "little") <= 0xDBFF):
+            data = data[:-2]
+        if data and 0xDC00 <= int.from_bytes(data[:2], "little") <= 0xDFFF:
+            if not request.anchor:
+                raise ReadOnlyQueryError(
+                    "读取位置位于 UTF-16 字符中间，请使用上次返回的 next_offset。")
+            start, data = start + 1, data[2:]
+        body = data.decode("utf-16-le")
+        end = start + len(data) // 2
+        # 每个普通结果单元仍最多 500 字；上下页以原定义偏移对齐。
+        rows = [{"part": i // 500 + 1, "definition_chunk": body[i:i + 500]}
+                for i in range(0, len(body), 500)]
+        return QueryResult(
+            query_name=query.name, columns=["part", "definition_chunk"], rows=rows,
+            returned_rows=len(rows), truncated=end < total,
+            definition_info={"schema_name": request.schema_name, "name": request.name,
+                             "object_id": object_id, "revision": revision, "start_offset": start,
+                             "next_offset": end if end < total else None, "total_length": total,
+                             "end_offset": end, "end_of_definition": end == total},
         )
 
     def _connect(self) -> Any:

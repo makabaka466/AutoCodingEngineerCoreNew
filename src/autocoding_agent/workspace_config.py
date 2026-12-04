@@ -48,7 +48,7 @@ class WorkspaceProject(WorkspaceConfig):
 
     id: str = Field(
         pattern=r"^ace-[a-zA-Z0-9_-]+$",
-        description="稳定项目标识，同时用作两份知识文件的目录名",
+        description="稳定项目标识，同时用作各类项目知识文件的目录名",
     )
     name: str = Field(description="界面展示名称，允许修改")
     previous_paths: list[str] = Field(default_factory=list, description="旧会话归属匹配路径")

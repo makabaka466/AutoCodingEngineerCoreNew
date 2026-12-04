@@ -271,6 +271,11 @@ def test_oracle_save_binding_and_mixed_dialect_context(catalog, monkeypatch):
     assert oracle_result.source.database_type == "oracle"
     assert sql_result.source.database_type == "sqlserver"
     assert "Oracle SQL" in access.context(session) and "T-SQL" in access.context(session)
+    with pytest.raises(ValueError, match="SQL Server"):
+        access.execute(session, DataQuery(
+            name="proc", purpose="查过程", query_kind="procedure_definition",
+            datasource_id="ds-oracle", procedure={"schema_name": "MES", "name": "RULE"},
+        ), "business_data")
     assert calls == [("ds-menu", "ds-menu")]
     with pytest.raises(ValueError, match="不属于"):
         access.execute(session, query(datasource_id="ds-business"))

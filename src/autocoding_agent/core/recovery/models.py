@@ -1,16 +1,8 @@
-"""User-visible recovery choices and scan results."""
+"""兼容旧导入路径，复用同一份实现与类型。"""
 
-from enum import StrEnum
+from autocoding_agent.model.task.recovery import RecoveryAction, RecoveryScanResult
 
-from pydantic import BaseModel, Field
-
-
-class RecoveryAction(StrEnum):
-    READ_ONLY_INSPECT = "read_only_inspect"
-    REPLAN = "replan"
-    CANCEL = "cancel"
-
-
-class RecoveryScanResult(BaseModel):
-    recovered_task_ids: list[str] = Field(default_factory=list)
-    skipped_live_run_ids: list[str] = Field(default_factory=list)
+__all__ = [
+    "RecoveryAction",
+    "RecoveryScanResult",
+]

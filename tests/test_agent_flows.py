@@ -21,6 +21,7 @@ from autocoding_agent.core.hermes import (
 )
 from autocoding_agent.core.models import (
     AgentDecision,
+    AgentEvent,
     AgentMode,
     AgentSession,
     AgentStatus,
@@ -28,6 +29,7 @@ from autocoding_agent.core.models import (
     ApprovalScope,
     CapabilityDraft,
     ChangeProposal,
+    ChatMessage,
     EventType,
     ProposedChange,
     RuntimeResult,
@@ -1054,20 +1056,27 @@ def test_incident_handoff_is_read_only_until_reviewed_and_survives_restart(tmp_p
     state = tmp_path / "state"
     app = _app(state, runtime)
     incident = _diagnosed_incident(workspace)
-    first = app.start_incident_remediation(incident)
+    incident.last_decision.recommended_actions.append("Use a different solution.")
+    first = app.start_incident_remediation(incident, solution_number=1)
     assert first.task_state == TaskState.WAITING_MODIFY_APPROVAL
     assert len(runtime.turns) == 1
     assert runtime.turns[0].mode == AgentMode.INSPECT
     assert "Two writes lack" in runtime.turns[0].user_message
+    assert '"user_selected_solution": {"number": 1, "action": "Make both writes atomic."}' in (
+        runtime.turns[0].user_message
+    )
     assert "影响" in runtime.turns[0].user_message
     assert not list(workspace.iterdir())
     saved = app.get_session(first.session_id)
     assert saved.source_incident_key == f"{incident.id}:1"
+    assert saved.source_solution_number == 1
     assert incident.task_state == TaskState.COMPLETED
     assert incident.runtime_session_id is None
 
     restarted = _app(state, runtime)
-    duplicate = restarted.start_incident_remediation(incident)
+    duplicate = restarted.start_incident_remediation(incident, solution_number=1)
+    with pytest.raises(ValueError, match="已有处理任务"):
+        restarted.start_incident_remediation(incident, solution_number=2)
     assert duplicate.session_id == first.session_id
     assert len(runtime.turns) == 1
     after_modify = restarted.approve(first.session_id)
@@ -1079,6 +1088,78 @@ def test_incident_handoff_is_read_only_until_reviewed_and_survives_restart(tmp_p
     next_cycle = restarted.start_incident_remediation(incident)
     assert next_cycle.session_id != first.session_id
     assert runtime.turns[-1].mode == AgentMode.INSPECT
+
+
+@pytest.mark.parametrize(("actions", "expected"), [
+    ("1. 改用托管驱动\n2. 修改配置\n\n## 数据修复方案（仅供审阅，未执行）\n"
+     "\n1. SQL 预览\n2. 回退 SQL", (2, "修改配置")),
+    ("1. 改驱动需要以下步骤：\n1. 更新引用\n2. 更新连接\n2. 安装客户端", None),
+    ("1. 改驱动\n  1. 更新引用\n  2. 更新连接\n2. 安装客户端", None),
+    ("1. 改驱动\n下一行继续说明\n2. 安装客户端", None),
+    ("1. 改驱动\n3. 安装客户端", None),
+])
+def test_legacy_solution_choice_requires_unambiguous_numbering(tmp_path, actions, expected):
+    incident = _diagnosed_incident(tmp_path)
+    incident.cycle_number = 2
+    incident.cycle_objective = "执行方案2"
+    incident.messages = [
+        ChatMessage(role="assistant", content="异常总结\n连接失败\n\n解决方案\n" + actions),
+    ]
+    incident.events = [
+        AgentEvent(type=EventType.DECISION_RECORDED, message="完成", command_id="first",
+                   data={"decision_type": "completed", "completion_kind": "diagnosis"}),
+        AgentEvent(type=EventType.TASK_COMPLETED, message="完成", command_id="first",
+                   data={"cycle_number": 1}),
+    ]
+    assert incident.previous_solution_choice == expected
+
+
+def test_reopened_incident_restores_structured_choice_independent_of_report_layout(tmp_path):
+    from autocoding_agent.core.state_machine.models import AgentCommand, AgentCommandType
+    from autocoding_agent.incident.engine import IncidentEngine
+
+    incident = _diagnosed_incident(tmp_path)
+    action = "替换托管驱动。\n1. 核对实例\n2. 更换参数。"
+    incident.last_decision.recommended_actions = ["安装客户端", action]
+    # 展示层可以改变标题、编号与排版，交接始终取上轮的原文。
+    incident.messages.append(ChatMessage(role="assistant", content="请查看右侧方案"))
+    command = AgentCommand(task_id=incident.id, type=AgentCommandType.SUBMIT_USER_INPUT,
+                           expected_version=incident.version)
+    IncidentEngine._reopen_completed_cycle(incident, "执行方案2", command)
+    restored = IncidentSession.model_validate_json(incident.model_dump_json())
+    assert restored.previous_solution_choice == (2, action)
+    assert restored.events[-1].data["source_revision"] == incident.revision
+    restored.cycle_objective = "执行方案3"
+    assert restored.previous_solution_choice is None
+
+
+def test_rechecked_incident_handoff_keeps_original_choice_and_environment_answer(tmp_path):
+    incident = _diagnosed_incident(tmp_path)
+    incident.cycle_number = 2
+    incident.cycle_objective = "执行方案1"
+    incident.messages = [ChatMessage(role="assistant", content=(
+        "异常总结\n连接失败\n\n解决方案\n1. 改用托管驱动，需确认目标实例。\n2. 安装客户端"
+    ))]
+    incident.events = [
+        AgentEvent(type=EventType.DECISION_RECORDED, message="诊断完成", command_id="first",
+                   data={"decision_type": "completed", "completion_kind": "diagnosis"}),
+        AgentEvent(type=EventType.TASK_COMPLETED, message="完成", command_id="first",
+                   data={"cycle_number": 1}),
+    ]
+    incident.messages.extend([
+        ChatMessage(role="user", content="执行方案1"),
+        ChatMessage(role="assistant", content="SQTDB 应指向哪个实例？"),
+        ChatMessage(role="user", content="目标实例是 ERPTEST。"),
+    ])
+    incident.last_decision.recommended_actions = ["安装客户端", "改用托管驱动"]
+    runtime = ScriptedRuntime(_approval(ApprovalScope.MODIFY))
+    app = _app(tmp_path / "state", runtime)
+    outcome = app.start_incident_remediation(incident)
+    goal = app.get_session(outcome.session_id).goal
+    context = json.loads(goal.split("\n\n", 1)[1])
+    assert context["previous_cycle_selection"]["action"] == "改用托管驱动，需确认目标实例。"
+    assert context["recent_dialogue"][-1]["text"] == "目标实例是 ERPTEST。"
+    assert runtime.turns[0].mode == AgentMode.INSPECT
 
 
 @pytest.mark.parametrize("invalid", ["unfinished", "page_only", "cancelled", "no_solution"])

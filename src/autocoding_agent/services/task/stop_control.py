@@ -1,0 +1,9 @@
+"""停止标记的持久化接口，由工作流在安全边界读取，恢复时清除。"""
+
+from typing import Protocol
+
+
+class StopControl(Protocol):
+    def request_stop(self, task_id: str) -> None: ...
+    def stop_requested(self, task_id: str) -> bool: ...
+    def clear_stop(self, task_id: str) -> None: ...

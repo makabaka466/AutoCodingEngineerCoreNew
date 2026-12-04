@@ -28,12 +28,17 @@ from autocoding_agent.ports.runtime import (
     RuntimeEventSink,
     RuntimeInterruptedError,
     RuntimePolicyBlockedError,
+    RuntimeTurnTimeoutError,
 )
 from autocoding_agent.ports.structured_runtime import StructuredRuntimeResult
 
 
 class ClaudeCodeError(RuntimeError):
     """A recoverable, user-facing runtime failure."""
+
+
+class ClaudeCodeTimeoutError(ClaudeCodeError, RuntimeTurnTimeoutError):
+    """A CLI turn reached its deadline without delivering a final response."""
 
 
 class ClaudeCodeSearchPolicyError(ClaudeCodeError, RuntimePolicyBlockedError):
@@ -123,6 +128,9 @@ class ClaudeCodeRuntime:
     """Run one turn through Claude Code without reimplementing its agent loop."""
 
     investigation_entry_version = 1
+    incident_trace_version = 2
+    # 新契约要求每条面向用户的决策都带 assessment；缺失时宿主补问一次。
+    incident_assessment_version = 1
 
     def __init__(
         self,
@@ -303,7 +311,7 @@ class ClaudeCodeRuntime:
                 now = time.monotonic()
                 if now >= deadline:
                     self._terminate_process(process)
-                    raise ClaudeCodeError(
+                    raise ClaudeCodeTimeoutError(
                         f"Claude Code exceeded the {self.settings.claude_timeout_seconds}s "
                         "turn timeout."
                     )
@@ -512,7 +520,7 @@ class ClaudeCodeRuntime:
                 self.settings.claude_timeout_seconds,
                 _elapsed_ms(started_at),
             )
-            raise ClaudeCodeError(
+            raise ClaudeCodeTimeoutError(
                 f"Claude Code exceeded the {self.settings.claude_timeout_seconds}s turn timeout."
             ) from exc
 

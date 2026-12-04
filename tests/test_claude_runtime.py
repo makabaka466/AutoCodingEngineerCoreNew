@@ -25,7 +25,7 @@ from autocoding_agent.config import Settings
 from autocoding_agent.core.models import AgentMode, RuntimeTurn
 from autocoding_agent.core.runtime.models import RuntimeEventKind
 from autocoding_agent.incident.models import IncidentDecision, IncidentStatus
-from autocoding_agent.ports.runtime import RuntimePolicyBlockedError
+from autocoding_agent.ports.runtime import RuntimePolicyBlockedError, RuntimeTurnTimeoutError
 
 
 @pytest.mark.parametrize("reported,expected", [(0, 0), (1, 1), ("0", None), (True, None)])
@@ -75,6 +75,25 @@ def _turn(tmp_path: Path, *, runtime_session_id: str | None = None) -> RuntimeTu
 
 def _option_value(command: list[str], option: str) -> str:
     return command[command.index(option) + 1]
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_turn_deadline_has_typed_compatible_error(tmp_path, observed):
+    def runner(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    def popen(command, **kwargs):
+        return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+
+    settings = _settings(tmp_path).model_copy(update={"claude_timeout_seconds": 0})
+    runtime = ClaudeCodeRuntime(settings, runner=runner, popen_factory=popen)
+    turn = _turn(tmp_path)
+    with pytest.raises(RuntimeTurnTimeoutError, match="turn timeout") as error:
+        if observed:
+            runtime.run_observed(turn, "deadline", lambda event: None)
+        else:
+            runtime.run(turn)
+    assert isinstance(error.value, ClaudeCodeError)
 
 
 def test_build_command_contains_structured_contract_and_new_session_id(tmp_path: Path) -> None:
@@ -567,7 +586,7 @@ def test_observed_runtime_supports_incident_structured_contract(tmp_path: Path) 
     assert activities[0].kind == RuntimeEventKind.SYSTEM_INIT
 
 
-def test_observed_runtime_blocks_repository_wide_glob(tmp_path: Path) -> None:
+def test_observed_runtime_blocks_glob_outside_project(tmp_path: Path) -> None:
     stream = [
         {"type": "system", "subtype": "init", "model": "deepseek-test"},
         {
@@ -578,7 +597,7 @@ def test_observed_runtime_blocks_repository_wide_glob(tmp_path: Path) -> None:
                         "type": "tool_use",
                         "id": "tool-broad-glob",
                         "name": "Glob",
-                        "input": {"pattern": "**/*"},
+                        "input": {"pattern": "**/*", "path": str(tmp_path.parent)},
                     }
                 ]
             },
@@ -603,14 +622,14 @@ def test_observed_runtime_blocks_repository_wide_glob(tmp_path: Path) -> None:
     assert activities[-1].kind == RuntimeEventKind.POLICY_BLOCKED
     assert activities[-1].tool_name == "Glob"
     assert activities[-1].data["pattern"] == "**/*"
-    assert "禁止通配整个项目" in activities[-1].data["reason"]
+    assert "超出项目" in activities[-1].data["reason"]
 
 
-def test_observed_budget_allows_thirty_and_preserves_tools_before_block_in_same_message(tmp_path):
-    # 一次消息批量发出调用：第 31 次被拦截不应吞掉前 30 次的审计记录。
+def test_observed_budget_allows_fifty_and_preserves_tools_before_block_in_same_message(tmp_path):
+    # 一次消息批量发出调用时，第 51 次被拦截仍须保留前 50 次的审计记录。
     stream = {"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": f"search-{i}", "name": "Glob",
-         "input": {"pattern": f"**/Dependency{i}.cs"}} for i in range(31)
+         "input": {"pattern": f"**/Dependency{i}.cs"}} for i in range(51)
     ]}}
     script = f"print({json.dumps(json.dumps(stream))}, flush=True)"
 
@@ -624,8 +643,9 @@ def test_observed_budget_allows_thirty_and_preserves_tools_before_block_in_same_
     assert caught.value.policy == "source_search_budget"
     assert "范围过大" not in str(caught.value)
     calls = [a for a in activities if a.kind == RuntimeEventKind.TOOL_STARTED]
-    assert len(calls) == 30
-    assert [a.data["search_calls"] for a in calls] == list(range(1, 31))
+    assert len(calls) == 50
+    assert [a.data["search_calls"] for a in calls] == list(range(1, 51))
+    assert all(a.data["search_limit"] == 50 for a in calls)
     assert not calls[13].data["review_due"]
     assert calls[14].data["review_due"]
     assert activities[-1].data["budget_exhausted"]

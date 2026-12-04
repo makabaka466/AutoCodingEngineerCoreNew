@@ -9,7 +9,11 @@ from autocoding_agent.adapters.json_incident_store import JsonIncidentStore
 from autocoding_agent.adapters.sqlite_incident_store import SQLiteIncidentStore
 from autocoding_agent.application import build_application
 from autocoding_agent.config import Settings
-from autocoding_agent.core.investigation import InvestigationEntry, accept_entry
+from autocoding_agent.core.investigation import (
+    InvestigationEntry,
+    accept_entry,
+    entry_verification_gaps,
+)
 from autocoding_agent.core.models import AgentEvent, EventType
 from autocoding_agent.core.runtime.models import RuntimeActivity, RuntimeEventKind
 from autocoding_agent.core.state_machine.models import TaskState
@@ -17,6 +21,9 @@ from autocoding_agent.core.workflow import WorkflowEvidence, read_fingerprint
 from autocoding_agent.database_models import DataQuery, QueryObservation
 from autocoding_agent.incident.engine import IncidentEngine
 from autocoding_agent.incident.models import IncidentDecision, IncidentSession, IncidentStatus
+from autocoding_agent.model.incident.trace import IncidentTrace
+from autocoding_agent.services.incident.entry_review import defer_unresolved_page_conflict
+from autocoding_agent.services.incident.tracing import supported_write_claim
 from autocoding_agent.workspace_knowledge import KnowledgeDomain, MarkdownKnowledgeService
 
 
@@ -49,7 +56,7 @@ def record_read(session, workspace):
     )
 
 
-@pytest.mark.parametrize("kind", ["page", "api", "background"])
+@pytest.mark.parametrize("kind", ["page", "api", "background", "code"])
 def test_confirmed_code_entry_requires_actual_current_read(tmp_path, kind):
     session = IncidentSession(workspace=str(tmp_path), problem="异常")
     (tmp_path / "handler.py").write_text("route = '/orders'", encoding="utf-8")
@@ -60,6 +67,20 @@ def test_confirmed_code_entry_requires_actual_current_read(tmp_path, kind):
     assert accept_entry(session, entry(kind)).state == "confirmed"
     (tmp_path / "handler.py").write_text("route = '/other'", encoding="utf-8")
     assert accept_entry(session, entry(kind)).state == "candidate"
+
+
+@pytest.mark.parametrize("citation", ["handler.py:1", "handler.py:1-2"])
+def test_line_reference_binds_only_to_current_successful_file_read(tmp_path, citation):
+    session = IncidentSession(workspace=str(tmp_path), problem="异常")
+    record_read(session, tmp_path)
+    proposed = entry(evidence=[WorkflowEvidence(kind="code", reference=citation)])
+    checked = accept_entry(session, proposed)
+    assert checked.state == "confirmed"
+    assert [(item.reference, item.event_id) for item in checked.evidence] == [
+        ("handler.py", session.events[0].id)
+    ]
+    (tmp_path / "handler.py").write_text("changed", encoding="utf-8")
+    assert accept_entry(session, proposed).state == "candidate"
 
 
 def test_omitted_source_reference_binds_real_read_but_never_promotes_candidate(tmp_path):
@@ -75,6 +96,18 @@ def test_omitted_source_reference_binds_real_read_but_never_promotes_candidate(t
     assert checked.state == "candidate"
     from autocoding_agent.core.investigation import entry_text
     assert "尚未关联当前有效的源码读取记录：handler.py" in entry_text(checked)
+
+
+def test_missing_related_file_read_names_the_file_in_entry_repair(tmp_path):
+    session = IncidentSession(workspace=str(tmp_path), problem="异常")
+    record_read(session, tmp_path)
+    proposed = entry(evidence=[
+        WorkflowEvidence(kind="code", reference="handler.py:1"),
+        WorkflowEvidence(kind="code", reference="designer.py:329"),
+    ])
+    checked = accept_entry(session, proposed)
+    assert checked.state == "candidate"
+    assert entry_verification_gaps(checked) == ["尚未关联当前有效的源码读取记录：designer.py"]
 
 
 @pytest.mark.parametrize("workflow", ["development", "incident"])
@@ -300,6 +333,76 @@ def test_forged_completion_is_deferred_without_querying_or_claiming_success(tmp_
     outcome = engine.start(tmp_path, "POST /orders 异常")
     assert outcome.status == IncidentStatus.NEEDS_INPUT
     assert not engine.get_session(outcome.session_id).can_remediate
+
+
+@pytest.mark.parametrize("second_state", ["confirmed", "candidate"])
+def test_read_candidate_can_review_identity_separately_from_missing_history(tmp_path, second_state):
+    (tmp_path / "handler.py").write_text("route = '/orders'", encoding="utf-8")
+    runtime = ObservedEntryRuntime([
+        IncidentDecision(status="completed", entry=entry(state=state), message="已核对读取逻辑",
+                         diagnosis="接口只取最新行，旧行身份仍未知。")
+        for state in ["candidate", second_state]
+    ])
+    engine = IncidentEngine(runtime, JsonIncidentStore(tmp_path / "state"), None)
+    result = engine.start(tmp_path, "POST /orders 显示了旧记录，是从哪一条来的？")
+    assert len(runtime.turns) == 2
+    assert "单独判断入口身份" in runtime.turns[1].user_message
+    if second_state == "candidate":
+        assert result.status == IncidentStatus.NEEDS_INPUT and "POST /orders" in result.question
+        assert not engine.get_session(result.session_id).can_remediate
+    else:
+        assert result.status == IncidentStatus.COMPLETED and result.entry.state == "confirmed"
+
+
+@pytest.mark.parametrize("description", [
+    "保存时发生异常，已定位 handler.py。", "保存时堆栈指向 CheckStandard()。",
+    "POST /orders 保存失败。", "工单提交提示“未找到检验标准”。",
+])
+def test_incident_uses_available_clue_before_requesting_screenshot(tmp_path, description):
+    (tmp_path / "handler.py").write_text("def check(): pass", encoding="utf-8")
+    runtime = ScriptedStructuredRuntime([
+        IncidentDecision(status="needs_input", message="请上传截图。", question="请提供页面截图。"),
+        IncidentDecision(status="needs_input", message="需要区分环境。",
+                         clarification_kind="environment", question="问题发生在测试还是生产？"),
+    ])
+    engine = IncidentEngine(runtime, JsonIncidentStore(tmp_path / "state"), None)
+    result = engine.start(tmp_path, description)
+    assert result.question == "问题发生在测试还是生产？"
+    assert len(runtime.turns) == 2
+    assert "one focused read/search" in runtime.turns[-1].user_message
+    messages = engine.get_session(result.session_id).messages
+    assert all(msg.content != "请上传截图。" for msg in messages)
+    assert any(event.data.get("policy") == "investigation_entry" for event in result.events)
+
+
+def test_candidate_with_unread_target_cannot_submit_sql_but_can_investigate(tmp_path):
+    from test_incident_flow import FakeDatabase
+
+    (tmp_path / "handler.py").write_text("def save(): pass", encoding="utf-8")
+    runtime = ScriptedStructuredRuntime([
+        IncidentDecision(
+            status="query_required", entry=entry(state="candidate"),
+            message="查业务数据。", query_stage="business_data",
+            queries=[DataQuery(name="too_early", purpose="尚未核对入口", sql="SELECT 1")],
+        ),
+        IncidentDecision(status="needs_input", message="两个现场入口。",
+                         clarification_kind="business_choice", question="手工录入还是导入？"),
+    ])
+    db = FakeDatabase()
+    engine = IncidentEngine(runtime, JsonIncidentStore(tmp_path / "state"), db)
+    result = engine.start(tmp_path, "保存按钮失败")
+    assert len(runtime.turns) == 2 and not db.queries
+    assert result.question == "手工录入还是导入？"
+
+
+def test_no_clue_asks_immediately_and_duplicate_clue_check_stops(tmp_path):
+    ask = IncidentDecision(status="needs_input", message="需补线索。", question="有页面截图吗？")
+    runtime = ScriptedStructuredRuntime([ask.model_copy(deep=True) for _ in range(3)])
+    engine = IncidentEngine(runtime, JsonIncidentStore(tmp_path / "state"), None)
+    first = engine.start(tmp_path, "出错了")
+    assert first.task_state == TaskState.WAITING_INPUT and len(runtime.turns) == 1
+    second = engine.send(first.session_id, "堆栈在 CheckStandard()。")
+    assert second.task_state == TaskState.PAUSED and len(runtime.turns) == 3
 
 
 def test_navigation_is_shared_but_other_projects_are_not_indexed(tmp_path):
@@ -533,3 +636,114 @@ def test_database_fact_investigation_uses_bound_evidence(tmp_path, scenario):
         assert saved.investigation_entry.state == "confirmed"
         assert saved.last_decision.assessment.result != "cause_confirmed"
         assert len(saved.query_observations) == 1
+
+
+@pytest.mark.parametrize("kind", ["page", "api", "background", "code"])
+def test_candidate_with_current_read_may_collect_business_data(tmp_path, kind):
+    session = IncidentSession(workspace=str(tmp_path), problem="巡检保存页带出的数据不对")
+    record_read(session, tmp_path)
+    candidate = accept_entry(session, entry(kind, state="candidate", label="Collect"))
+    assert candidate.state == "candidate"
+    assert candidate.evidence and candidate.evidence[0].verified
+    decision = IncidentDecision(
+        status="query_required", entry=candidate, query_stage="business_data",
+        message="核对目标行的键值",
+        queries=[DataQuery(name="rows", sql="SELECT 1", purpose="核对目标行")],
+    )
+
+    checked, deferred = defer_unresolved_page_conflict(decision)
+
+    assert deferred is False and checked is decision
+
+
+def test_candidate_page_without_current_read_still_needs_verification(tmp_path):
+    session = IncidentSession(workspace=str(tmp_path), problem="异常")
+    candidate = accept_entry(session, entry("page", state="candidate", evidence=[]))
+    decision = IncidentDecision(
+        status="query_required", entry=candidate, query_stage="business_data",
+        message="核对目标行的键值",
+        queries=[DataQuery(name="rows", sql="SELECT 1", purpose="核对目标行")],
+    )
+
+    _, deferred = defer_unresolved_page_conflict(decision)
+
+    assert deferred is True
+
+
+@pytest.mark.parametrize("use_saved_trace", [False, True])
+@pytest.mark.parametrize("has_writer", [True, False])
+def test_page_read_write_mismatch_requires_the_relevant_code(tmp_path, use_saved_trace, has_writer):
+    session = IncidentSession(workspace=str(tmp_path), problem="巡检保存页带出的数据不对")
+    files = {
+        "handler.py": "item = TestItem()\nitem.key = csv.full_name\nrepo.save(item)" if has_writer
+                      else "def render_label(): return 'hello'",
+        "reader.py": "hits = [item for item in items if item.key == short_key]",
+    }
+    for name, code in files.items():
+        (tmp_path / name).write_text(code, encoding="utf-8")
+        session.events.append(AgentEvent(
+            type=EventType.TOOL_FINISHED, message="Read", data={
+                "tool_name": "Read", "path": name, "is_error": False,
+                "content_sha256": read_fingerprint(str(tmp_path), name),
+            },
+        ))
+    page = accept_entry(session, entry("page", label="采集页"))
+    trace = IncidentTrace(
+        direct_cause="采集页写入 TestItem.key，巡检页按短键匹配。",
+        evidence=[WorkflowEvidence(kind="code", reference=name) for name in files],
+        next_step="",
+    )
+    if use_saved_trace:
+        session.trace_entry, session.trace = page, trace
+    decision = IncidentDecision(
+        status="needs_input", entry=page, write_claim="function", trace=None if use_saved_trace
+        else trace,
+        message="采集页把整串项目名写入，保存页按测试项名精确匹配。",
+        question="这次采集是否执行了保存？",
+    )
+
+    assert supported_write_claim(session, decision, "function") is has_writer
+    assert not supported_write_claim(session, decision, "execution")
+
+
+@pytest.mark.parametrize("old_sample", ["absent", "verified", "wrong_fingerprint"])
+def test_page_mismatch_cannot_locate_old_record_in_unrelated_query(tmp_path, old_sample):
+    from autocoding_agent.model.database.query import QueryEvidenceSnapshot, QuerySource
+
+    session = IncidentSession(workspace=str(tmp_path), problem="保存页匹配不到旧记录")
+    refs = []
+    for path, code in [("handler.py", "item.key = csv.full_name"),
+                       ("reader.py", "found = item.key == short_key")]:
+        (tmp_path / path).write_text(code)
+        session.events.append(AgentEvent(type=EventType.TOOL_FINISHED, message="Read", data={
+            "tool_name": "Read", "path": path, "is_error": False,
+            "content_sha256": read_fingerprint(str(tmp_path), path),
+        }))
+        refs.append(WorkflowEvidence(kind="code", reference=path))
+    source = QuerySource(datasource_id="qa", name="QA", environment="test")
+    for name, date in [("recent", "2026-12-02"), ("older", "2026-11-29")]:
+        if name == "older" and old_sample == "absent":
+            continue
+        event = AgentEvent(type=EventType.DATABASE_QUERIES_EXECUTED, message="只读查询", data={
+            "query_stage": "business_data", "queries": [{
+                "name": name, "source": source.model_dump(), "sql_fingerprint": name,
+                "returned_rows": 1, "truncated": False,
+            }],
+        })
+        session.events.append(event)
+        session.query_evidence.append(QueryEvidenceSnapshot(
+            event_id=event.id, cycle_number=1, query_name=name, datasource_id=source.datasource_id,
+            sql_fingerprint="other" if name == "older" and old_sample == "wrong_fingerprint"
+            else name, source=source, columns=["key", "saved_at"],
+            rows=[{"key": "sample", "saved_at": date}], returned_rows=1,
+            truncated=False, sample_truncated=False,
+        ))
+        refs.append(WorkflowEvidence(kind="query", reference=name))
+    decision = IncidentDecision(
+        status="needs_input", entry=accept_entry(session, entry("page", label="保存页")),
+        write_claim="function", message="核对采集与读取规则。", question="需要按短键匹配吗？",
+        trace=IncidentTrace(direct_basis="database_state", evidence=refs, next_step="",
+                            direct_cause="两页按不同格式匹配 TestItem.key，涉及 2026-11-29 旧行。"),
+    )
+
+    assert supported_write_claim(session, decision, "function") is (old_sample == "verified")

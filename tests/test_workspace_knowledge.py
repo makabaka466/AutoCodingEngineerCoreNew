@@ -83,3 +83,42 @@ def test_markdown_knowledge_rejects_unsafe_branch_names(
 
     with pytest.raises(WorkspaceKnowledgeError):
         service.create_branch(KnowledgeDomain.DEVELOPMENT, unsafe)
+
+
+@pytest.mark.parametrize(("store_type", "workflow"), [
+    (CapabilityStore, KnowledgeDomain.DEVELOPMENT),
+    (IncidentCapabilityStore, KnowledgeDomain.INCIDENT),
+])
+def test_business_flow_knowledge_is_optional_shared_and_project_scoped(
+    tmp_path, store_type, workflow,
+):
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    project = "business_flow"  # 旧知识分支可自定义名字，不能覆盖该分支的工作流文档。
+    knowledge.ensure_project(project)
+    knowledge.ensure_project("two")
+    knowledge.save_branch(workflow, project, "# workflow rules")
+    store = store_type(tmp_path / "data", knowledge_root=knowledge.knowledge_root / workflow.value)
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    view = store.prepare(workspace, project)
+    index = view / "CAPABILITIES.md"
+    link = f"pinned/{project}/shared/business_flow.md"
+    assert link not in index.read_text(encoding="utf-8")
+
+    knowledge.save_branch(KnowledgeDomain.BUSINESS_FLOW, project, "上游按业务类型写入")
+    store.prepare(workspace, project)
+    assert (view / link).read_text(encoding="utf-8").strip() == "上游按业务类型写入"
+    rendered = index.read_text(encoding="utf-8")
+    assert f"[业务流程与数据流转]({link})" in rendered
+    assert "上游按业务类型写入" not in rendered
+    assert (view / "pinned" / project / f"{project}.md").read_text(encoding="utf-8").strip() == (
+        "# workflow rules"
+    )
+    other = store.prepare(workspace, "two")
+    assert not (other / link).exists()
+    assert "业务流程与数据流转" not in (other / "CAPABILITIES.md").read_text(encoding="utf-8")
+
+    knowledge.save_branch(KnowledgeDomain.BUSINESS_FLOW, project, "")
+    store.prepare(workspace, project)
+    assert not (view / link).exists()
+    assert link not in index.read_text(encoding="utf-8")

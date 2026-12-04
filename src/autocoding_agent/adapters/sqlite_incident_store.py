@@ -39,6 +39,32 @@ class SQLiteIncidentStore:
         if migrate_legacy_json:
             self._migrate_legacy_sessions()
 
+    def signal_finish_trace(self, task_id: str, cycle: int, expected_version: int | None) -> None:
+        """在同一事务核对用户看见的周期，并向工作线程发布收束意图和停止信号。"""
+        from autocoding_agent.services.incident.tracing import check_trace_request
+
+        with closing(self.database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT snapshot_json FROM incident_tasks WHERE task_id=?",
+                (self._safe_id(task_id),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(task_id)
+            current = IncidentSession.model_validate_json(row[0])
+            check_trace_request(current, cycle, expected_version)
+            connection.executemany(
+                "INSERT OR IGNORE INTO stop_requests (workflow,task_id) VALUES (?,?)",
+                [(f"incident_finish_{cycle}", task_id), (self.database.layout.tasks, task_id)],
+            )
+
+    def trace_finish_requested(self, task_id: str, cycle: int) -> bool:
+        with closing(self.database.connect()) as connection:
+            return connection.execute(
+                "SELECT 1 FROM stop_requests WHERE workflow=? AND task_id=?",
+                (f"incident_finish_{cycle}", task_id),
+            ).fetchone() is not None
+
     def create(self, session: IncidentSession) -> None:
         task_id = self._safe_id(session.id)
         original_revision, original_sequences = self._capture_mutable_fields(session)
@@ -127,6 +153,18 @@ class SQLiteIncidentStore:
                         stored_revision,
                     ),
                 )
+                if session.task_state == TaskState.COMPLETED or session.trace is None:
+                    # 根因恰在收束信号到达时得到确认，或直接原因被撤销。不要把旧 stop
+                    # 带入下一个调查命令；只有本周期确有 finish 意图时才能一并撤销。
+                    removed = connection.execute(
+                        "DELETE FROM stop_requests WHERE workflow=? AND task_id=?",
+                        (f"incident_finish_{session.cycle_number}", task_id),
+                    )
+                    if removed.rowcount:
+                        connection.execute(
+                            "DELETE FROM stop_requests WHERE workflow=? AND task_id=?",
+                            (self.database.layout.tasks, task_id),
+                        )
                 if cursor.rowcount != 1:
                     raise ConcurrentSessionUpdate(
                         f"Incident {task_id} changed during the update."
@@ -135,6 +173,9 @@ class SQLiteIncidentStore:
         except Exception:
             self._restore_mutable_fields(session, original_revision, original_sequences)
             raise
+
+    def list_project_history(self, project):
+        return self.database.list_project_history(project, "problem")
 
     def list(self) -> list[IncidentSession]:
         with closing(self.database.connect()) as connection:

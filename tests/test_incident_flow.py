@@ -30,7 +30,7 @@ from autocoding_agent.core.models import (
 )
 from autocoding_agent.core.progress import ProgressPhase
 from autocoding_agent.core.state_machine.models import TaskState
-from autocoding_agent.core.workflow import ResultKind, read_fingerprint
+from autocoding_agent.core.workflow import ResultKind, WorkflowAssessment, read_fingerprint
 from autocoding_agent.incident.capability_store import IncidentCapabilityStore
 from autocoding_agent.incident.engine import IncidentEngine
 from autocoding_agent.incident.models import (
@@ -111,9 +111,10 @@ def test_query_budget_preserves_evidence_and_requests_one_final_summary(
     assert len(database.queries) == 1
     assert len(runtime.turns) == 3
     assert "budget" in runtime.turns[-1].user_message
-    assert result.status == (
-        IncidentStatus.NEEDS_INPUT if repeat_after_budget else IncidentStatus.COMPLETED
-    )
+    assert result.task_state.value == "paused"
+    assert result.trace_budget_exhausted
+    assert result.question is None
+    assert not result.can_finish_trace
     assert result.assessment.result == ResultKind.PARTIAL
     assert len(result.query_observations) == 1
 
@@ -551,11 +552,17 @@ def test_incident_flow_locates_page_queries_data_and_diagnoses(tmp_path: Path) -
     assert store.load(outcome.session_id).project == "生物"
     assert "selected the knowledge project '生物'" in runtime.turns[0].system_prompt
     session_file = tmp_path / "data" / "incidents" / f"{outcome.session_id}.json"
-    assert '"status": "stuck"' not in session_file.read_text(encoding="utf-8")
+    saved = json.loads(session_file.read_text(encoding="utf-8"))
+    samples = saved.pop("query_evidence")
+    assert samples[0]["rows"] == [{"id": 42, "status": "stuck"}]
+    assert outcome.query_evidence[0]["cited"] is False
+    assert '"status": "stuck"' not in json.dumps(saved)
     assert outcome.capability_document is not None
     document = Path(outcome.capability_document)
     assert document.parent.parent.name == "incident"
-    assert "Order 42 remains in the stuck state." in document.read_text(encoding="utf-8")
+    capability_text = document.read_text(encoding="utf-8")
+    assert "Order 42 remains in the stuck state." in capability_text
+    assert '"status": "stuck"' not in capability_text
     transitions = [
         event.data["to"]
         for event in outcome.events
@@ -1635,3 +1642,77 @@ def test_related_screenshot_page_requires_image_and_current_source(
     IncidentEngine._separate_related_pages(session, decision, [object(), object()], "c")
     assert decision.page.source_paths == expected
     assert bool(decision.page.related_paths) == (delivered and not changed)
+
+
+class AssessmentAwareRuntime(ScriptedStructuredRuntime):
+    incident_assessment_version = 1
+
+
+def test_new_runtime_gets_one_bounded_repair_when_assessment_is_missing(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace-assessment-repair"
+    workspace.mkdir()
+    runtime = AssessmentAwareRuntime([
+        IncidentDecision(
+            status=IncidentStatus.COMPLETED, page=_page(),
+            message="候选诊断", diagnosis="采集后未保存。", recommended_actions=["核对记录"],
+        ),
+        IncidentDecision(
+            status=IncidentStatus.NEEDS_INPUT,
+            message="还需要确认弹窗结果。",
+            question="采集弹窗当时点的是「是」吗？",
+            assessment=WorkflowAssessment(
+                phase="waiting_input", reason="等待现场操作事实。",
+            ),
+        ),
+    ])
+    engine = IncidentEngine(
+        runtime, JsonIncidentStore(tmp_path / "data-assessment-repair"), None,
+    )
+
+    outcome = engine.start(workspace, "巡检保存页带出的数据不对")
+
+    assert len(runtime.turns) == 2
+    assert "assessment" in runtime.turns[1].user_message
+    assert outcome.status == IncidentStatus.NEEDS_INPUT
+    saved = engine.get_session(outcome.session_id)
+    assert any(
+        event.type == EventType.POLICY_REPAIR_REQUESTED
+        and event.data.get("policy") == "assessment_contract"
+        for event in saved.events
+    )
+
+
+def test_incident_clarification_reuses_visible_question_without_format_retry(tmp_path):
+    question = "采集弹窗当时点的是「是」吗？"
+    runtime = AssessmentAwareRuntime([
+        IncidentDecision(status="needs_input", message="需要核对现场操作。", question=question),
+        IncidentDecision(status="needs_input", message="已收到答复。", question="是否有回执？"),
+    ])
+    engine = IncidentEngine(runtime, JsonIncidentStore(tmp_path / "state"), None)
+    first = engine.start(tmp_path, "巡检数据不对")
+    assert first.question == question and len(runtime.turns) == 1
+    engine.send(first.session_id, "是的")
+    assert question in runtime.turns[1].user_message and "是的" in runtime.turns[1].user_message
+    assert engine.get_session(first.session_id).messages[-2].content == "是的"
+
+
+def test_query_result_prompt_asks_for_the_answer_before_another_query(tmp_path: Path):
+    query = DataQuery(name="rows", purpose="核对目标行", sql="SELECT 1")
+    runtime = ScriptedStructuredRuntime([
+        IncidentDecision(
+            status=IncidentStatus.QUERY_REQUIRED, page=_page(), message="Checking data.",
+            query_stage=IncidentQueryStage.BUSINESS_DATA, queries=[query],
+        ),
+        IncidentDecision(
+            status=IncidentStatus.COMPLETED, reuse_verified_page=True,
+            message="Data is saved.", diagnosis="The key format explains the missing read.",
+        ),
+    ])
+    engine = IncidentEngine(runtime, JsonIncidentStore(tmp_path / "data"), FakeDatabase())
+
+    outcome = engine.start(tmp_path, "采集的数据有没有保存？")
+
+    assert outcome.status == IncidentStatus.COMPLETED
+    assert "answer the user's original question" in runtime.turns[1].user_message

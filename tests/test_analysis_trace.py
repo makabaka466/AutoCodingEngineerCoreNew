@@ -22,6 +22,38 @@ def event(event_type: EventType, sequence: int, **data) -> AgentEvent:
                       + timedelta(seconds=sequence))
 
 
+def test_incident_trace_projects_only_public_causal_evidence():
+    trace = AnalysisTrace()
+    trace.append([event(EventType.DECISION_RECORDED, 1, trace={
+        "direct_cause": "下游查询缺少明细", "root_cause": "上游分支仅保存表头",
+        "evidence": [{"kind": "code", "reference": "Reader.cs", "event_id": "abcdefgh99",
+                      "verified": True, "rows": ["PRIVATE ROW"]}],
+        "root_evidence": [{"kind": "code", "reference": "Writer.cs", "verified": True},
+                          {"kind": "code", "reference": "Unknown.cs", "verified": False}],
+        "sql": "PRIVATE SQL",
+    })])
+    step = trace.sections["legacy"].steps[0]
+    assert step.title == "异常原因溯源"
+    assert "下游查询缺少明细" in step.detail and "上游分支仅保存表头" in step.detail
+    assert "Reader.cs" in step.detail and "Writer.cs" in step.detail
+    assert "abcdefgh" in step.detail
+    assert all(value not in step.detail for value in ("Unknown.cs", "PRIVATE ROW", "PRIVATE SQL"))
+
+
+def test_local_root_shows_one_cause_and_one_evidence_reference():
+    trace = AnalysisTrace()
+    ref = {"kind": "code", "reference": "Scan.cs", "event_id": "scan1234", "verified": True}
+    trace.append([event(EventType.DECISION_RECORDED, 1, trace={
+        "cause_status": "local_confirmed",
+        "direct_cause": "第十盘进入数量校验分支", "root_cause": "前置上限少算了一盘",
+        "evidence": [ref], "root_evidence": [ref],
+    })])
+    step = trace.sections["legacy"].steps[0]
+    assert "本地根因：前置上限少算了一盘" in step.detail
+    assert step.detail.count("Scan.cs") == 1
+    assert "上游" not in step.detail
+
+
 def test_trace_pairs_across_pages_and_preserves_turns_on_resume():
     turn = event(EventType.TURN_STARTED, 1)  # 历史开始事件没有command_id。
     started = event(EventType.TOOL_STARTED, 2, tool_name="Read", tool_use_id="tool-1",

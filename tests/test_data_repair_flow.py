@@ -80,7 +80,14 @@ def test_bound_query_to_repair_plan_persists_without_writes_or_implicit_approval
         assert query_audit["datasource_id"] == "ds-business"
     assert not getattr(saved, "pending_approval", None)
     assert not list(workspace.iterdir())
-    assert "PRIVATE_RAW_VALUE" not in saved.model_dump_json()
+    # 异常报告可留存被引用的状态值。通用审计、消息、修复模板及开发任务继续隔离行数据。
+    assert "PRIVATE_RAW_VALUE" not in saved.model_dump_json(exclude={"query_evidence"})
+    if workflow == "incident":
+        if unresolved:
+            assert [record["cited"] for record in outcome.query_evidence] == [False]
+        else:
+            rows = outcome.query_evidence[0]["sample"]["rows"]
+            assert rows == [{"ID": 17, "STATE": "PRIVATE_RAW_VALUE"}]
     if unresolved:
         assert outcome.task_state.value == "waiting_input"
         assert "应恢复原状态还是撤销订单" in outcome.message

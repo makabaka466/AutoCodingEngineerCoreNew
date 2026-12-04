@@ -63,6 +63,7 @@ from autocoding_agent.interfaces.desktop_ui import (
 from autocoding_agent.interfaces.knowledge_management_ui import KnowledgeManagementDialog
 from autocoding_agent.interfaces.system_settings_ui import SystemSettingsDialog
 from autocoding_agent.knowledge_rag.service import build_fake_rag_service
+from autocoding_agent.model.incident.trace import IncidentTrace
 from autocoding_agent.model_setup import ClaudeInstallation, ModelSetupState
 from autocoding_agent.sqlserver_config import (
     SQLServerAuthentication,
@@ -340,9 +341,14 @@ class FakeIncidentApplication:
         session_id: str,
         action: RecoveryAction = RecoveryAction.READ_ONLY_INSPECT,
         *,
+        message: str = "",
+        attachments: list[MessageAttachment] | None = None,
+        command_id: str | None = None,
+        expected_version: int | None = None,
         progress_sink: ProgressSink | None = None,
     ) -> IncidentOutcome:
         self.calls.append(("resume", session_id, action.value))
+        self.resume_payload = (message, list(attachments or []), command_id, expected_version)
         session = self.sessions[session_id]
         return IncidentOutcome(
             session_id=session.id,
@@ -386,7 +392,7 @@ class FakeWorkspaceService:
 @pytest.fixture(autouse=True)
 def isolated_project_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # UI tests must never migrate or modify the developer's actual project catalog/knowledge.
-    for module in ("desktop_ui", "system_settings_ui"):
+    for module in ("desktop.workspace", "system_settings_ui"):
         monkeypatch.setattr(
             f"autocoding_agent.interfaces.{module}.WorkspaceConfigService",
             lambda **kwargs: FakeWorkspaceService(Path.cwd()),
@@ -808,6 +814,78 @@ def test_recovery_state_shows_explicit_safe_choices(root: tk.Toplevel) -> None:
     assert application.calls == [("resume", session.id, "replan")]
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_trace_budget_controls_follow_evidence(root, tmp_path, monkeypatch, confirmed):
+    trace = IncidentTrace(
+        direct_cause="订单校验读取结果为空，触发缺记录提示",
+        evidence=[{"kind": "code", "reference": "Order.cs", "verified": True}],
+        next_step="核对上游写入条件",
+    ) if confirmed else None
+    session = IncidentSession(
+        workspace=str(tmp_path), problem="订单无法提交", status=IncidentStatus.FAILED,
+        task_state=TaskState.PAUSED, trace_budget_exhausted=True, trace=trace,
+    )
+    application = FakeIncidentApplication([session])
+    client = DesktopClient(root, FakeApplication(), application)
+    client._flow_session_ids[FlowKind.INCIDENT] = session.id
+    operations = _capture_operation(client)
+    client._select_flow(FlowKind.INCIDENT)
+
+    assert client.trace_controls.winfo_manager() == "grid"
+    assert client.trace_continue.winfo_manager() == "grid"
+    assert "本轮预算已用完" in client.trace_hint.cget("text")
+    if confirmed:
+        assert client.trace_finish.winfo_manager() == "grid"
+        assert client.trace_finish.cget("text") == "取消"
+        assert "追查上游根因" in client.trace_hint.cget("text")
+        calls = []
+        monkeypatch.setattr(application, "finish_trace",
+                            lambda task, **kw: calls.append((task, kw)), raising=False)
+        client._finish_incident_trace()
+        operations.pop()()
+        assert calls[0][0] == session.id
+        assert calls[0][1]["expected_cycle"] == session.cycle_number
+        assert calls[0][1]["expected_version"] == session.version
+    else:
+        assert not client.trace_finish.winfo_manager()
+        assert "尚未确认" in client.trace_hint.cget("text")
+        client._resume_recovery()
+        operations.pop()()
+        assert application.calls == [("resume", session.id, "read_only_inspect")]
+
+
+def test_running_trace_control_targets_only_the_active_incident(root, tmp_path, monkeypatch):
+    session = IncidentSession(workspace=str(tmp_path), problem="订单数据不完整")
+    application = FakeIncidentApplication([session])
+    client = DesktopClient(root, FakeApplication(), application)
+    client._flow_session_ids[FlowKind.INCIDENT] = session.id
+    client._select_flow(FlowKind.INCIDENT)
+    client._task_operation = True
+    client._set_busy(True)
+    client._active_task_id = session.id
+    calls = []
+    monkeypatch.setattr(application, "request_finish_trace",
+                        lambda task, **kw: calls.append((task, kw)), raising=False)
+    for task in ("另一个任务", session.id):
+        client._present_progress(ProgressEvent.for_phase(
+            ProgressWorkflow.INCIDENT, ProgressPhase.DIAGNOSING_CAUSE, task_id=task,
+            trace_cycle=session.cycle_number,
+        ))
+        if task != session.id:
+            assert not client.trace_controls.winfo_manager()
+    assert client.trace_finish.winfo_manager() == "grid"
+    assert not client.trace_continue.winfo_manager()
+    client._finish_incident_trace()
+    client._finish_incident_trace()
+    assert calls == [(session.id, {"expected_cycle": session.cycle_number})]
+    assert client.trace_finish.cget("state") == "disabled"
+    client._present_progress(ProgressEvent.for_phase(
+        ProgressWorkflow.INCIDENT, ProgressPhase.DIAGNOSING_CAUSE, task_id=session.id,
+        trace_invalidated=True,
+    ))
+    assert not client.trace_controls.winfo_manager()
+
+
 def test_incident_recovery_uses_same_explicit_recovery_controls(root: tk.Toplevel) -> None:
     session = IncidentSession(
         workspace=str(Path.cwd()),
@@ -827,12 +905,127 @@ def test_incident_recovery_uses_same_explicit_recovery_controls(root: tk.Topleve
     client._select_flow(FlowKind.INCIDENT)
 
     assert "恢复异常诊断" in client.approval_title.cget("text")
-    assert client.approve_button.cget("text") == "继续只读诊断"
+    assert client.approve_button.cget("text") == "继续调查"
+    assert client.prompt_input.cget("state") == "normal"
+    assert client.status_badge.cget("text") == "调查已暂停"
+    assert client.status_badge.cget("fg") != COLORS["danger"]
+    client._toggle_review()
+    assert client.review_toggle.cget("text") == "查看恢复"
     assert client.reject_button.cget("text") == "取消诊断"
     assert client.recovery_replan_button.cget("text") == "重新调查"
     client._resume_recovery()
     operations[0]()
     assert application.calls == [("resume", session.id, "read_only_inspect")]
+
+
+@pytest.mark.parametrize("state,budget", [
+    (TaskState.PAUSED, False), (TaskState.PAUSED, True), (TaskState.RECOVERY_REQUIRED, False),
+])
+def test_resume_submits_materials_to_same_session(root, tmp_path, state, budget):
+    from PIL import Image
+
+    from autocoding_agent.incident_attachments import IncidentAttachmentStore
+
+    source = tmp_path / "上游截图.png"
+    Image.new("RGB", (20, 20), "white").save(source)
+    session = IncidentSession(workspace=str(tmp_path), problem="仓位修改失败",
+                              status=IncidentStatus.FAILED, task_state=state,
+                              trace_budget_exhausted=budget)
+    app = FakeIncidentApplication([session])
+    client = DesktopClient(root, FakeApplication(), app,
+                           workspace_service=FakeWorkspaceService(tmp_path),
+                           attachment_store=IncidentAttachmentStore(root=tmp_path / "drafts"))
+    client._flow_session_ids[FlowKind.INCIDENT] = session.id
+    client._select_flow(FlowKind.INCIDENT)
+    operations = _capture_operation(client)
+    client._add_images([source])
+    attachment = client._pending_attachments[0]
+    client.prompt_input.insert("1.0", "这是上一步保存的截图")
+    client._resize_prompt()
+    assert client.send_button.cget("text") == "补充并继续"
+    if budget:
+        client.trace_continue.invoke()
+    elif state == TaskState.RECOVERY_REQUIRED:
+        client.approve_button.invoke()
+    else:
+        client.send_button.invoke()
+    assert len(operations) == 1
+    operations[0]()
+    assert app.calls == [("resume", session.id, "read_only_inspect")]
+    text, attachments, command, version = app.resume_payload
+    assert text == "这是上一步保存的截图"
+    assert attachments == [attachment]
+    assert command and version == session.version
+
+
+def test_recovery_keeps_draft_when_path_or_submission_is_rejected(root, tmp_path, monkeypatch):
+    session = IncidentSession(workspace=str(tmp_path), problem="仓位写入失败",
+                              status=IncidentStatus.FAILED, task_state=TaskState.PAUSED)
+    app = FakeIncidentApplication([session])
+    client = DesktopClient(root, FakeApplication(), app,
+                           workspace_service=FakeWorkspaceService(tmp_path))
+    client._flow_session_ids[FlowKind.INCIDENT] = session.id
+    client._select_flow(FlowKind.INCIDENT)
+    wrong_path = str(tmp_path.parent / "another-repository" / "StorageScan.cs")
+    client.prompt_input.insert("1.0", wrong_path)
+    client._resume_recovery()
+    assert not client._busy
+    assert client.prompt_input.get("1.0", "end-1c") == wrong_path
+    assert not app.calls
+    client.prompt_input.delete("1.0", "end")
+    message = "仓位修改失败，附件是上一页面的提示"
+    client.prompt_input.insert("1.0", message)
+
+    def stale(*args, **kwargs):
+        raise ValueError("会话版本已经变化")
+
+    monkeypatch.setattr(app, "resume", stale)
+    monkeypatch.setattr("tkinter.messagebox.showerror", lambda *args, **kwargs: None)
+    client._send_message()
+    deadline = time.monotonic() + 4
+    while client._busy and time.monotonic() < deadline:
+        root.update()
+    assert not client._busy and client.session_id == session.id
+    assert client.prompt_input.get("1.0", "end-1c") == message
+
+
+@pytest.mark.parametrize("scale", [1, 1.25, 1.5, 2])
+def test_resized_action_labels_and_narrow_review_fit_at_windows_scaling(root, scale):
+    from autocoding_agent.interfaces.desktop.review_panel import ReviewPanels
+
+    previous = root.tk.call("tk", "scaling")
+    try:
+        root.tk.call("tk", "scaling", 96 / 72 * scale)
+        root.geometry("286x510")
+        root.deiconify()
+        panes = tk.PanedWindow(root, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        panel = ReviewPanels(panes, **dict.fromkeys(
+            ("close_analysis", "return_to_review", "open_analysis", "toggle_review",
+             "approve", "reject", "replan"), lambda: None,
+        ))
+        panes.add(panel.approval_frame, stretch="always")
+        panel.review_analysis_button.grid(row=0, column=1)
+        panel.approval_title.configure(text="恢复异常诊断")
+        panel.recovery_replan_button.grid(row=0, column=2)
+        panel.approve_button.configure(text="继续只读诊断")
+        panel.approve_button.grid_configure(column=3)
+        for width in (286, 720):
+            root.geometry(f"{width}x510")
+            root.update()
+            for button in (panel.reject_button, panel.recovery_replan_button, panel.approve_button,
+                           panel.review_analysis_button, panel.collapse_approval_button):
+                text = next(item for item in button.find_all() if button.type(item) == "text")
+                left, _, right, _ = button.bbox(text)
+                assert 0 <= left < right <= button.winfo_width()
+                assert button.winfo_rootx() + right <= root.winfo_rootx() + root.winfo_width()
+        panel.approve_button.configure(text="查看方案 · 待处理")
+        root.update()
+        text = next(i for i in panel.approve_button.find_all()
+                    if panel.approve_button.type(i) == "text")
+        assert panel.approve_button.bbox(text)[2] <= panel.approve_button.winfo_width()
+    finally:
+        root.tk.call("tk", "scaling", previous)
 
 
 def test_new_task_routes_first_message_to_application_start(
@@ -1520,9 +1713,21 @@ def test_project_settings_creates_both_documents_and_keeps_them_on_rename(
     assert service.list_projects()[0].id == project.id
     assert dialog.knowledge_branch_var.get() == "改名项目"
     assert dialog.knowledge_editor.get("1.0", "end-1c").strip() == "业务规则"
+    assert "业务流程与数据流转" in dialog.knowledge_domain_combo.cget("values")
+    dialog.knowledge_domain_var.set("业务流程与数据流转")
+    dialog._refresh_knowledge()
+    assert dialog.knowledge_path_var.get() == (
+        f"knowledge/business_flow/{project.id}/{project.id}.md"
+    )
+    assert dialog.knowledge_editor.get("1.0", "end-1c") == ""
+    dialog.knowledge_editor.insert("1.0", "仅自动导入写明细")
+    assert dialog._save_knowledge()
     dialog.knowledge_domain_var.set("异常处理")
     dialog._refresh_knowledge()
     assert dialog.knowledge_editor.get("1.0", "end-1c") == ""
+    dialog.knowledge_domain_var.set("业务流程与数据流转")
+    dialog._refresh_knowledge()
+    assert dialog.knowledge_editor.get("1.0", "end-1c").strip() == "仅自动导入写明细"
     dialog._close()
 
 
@@ -1617,7 +1822,7 @@ def test_uploaded_and_pasted_images_preview_remove_send_and_reopen(root, tmp_pat
     source = tmp_path / "upload.png"
     with Image.new("RGB", (320, 150), "red") as image:
         image.save(source)
-    monkeypatch.setattr("autocoding_agent.interfaces.desktop_ui.filedialog.askopenfilenames",
+    monkeypatch.setattr("autocoding_agent.interfaces.desktop.workspace.filedialog.askopenfilenames",
                         lambda **_: (str(source),))
     monkeypatch.setattr(ImageGrab, "grabclipboard", lambda: Image.new("RGB", (1000, 200), "blue"))
     application = FakeIncidentApplication()
@@ -1686,7 +1891,7 @@ def test_log_button_opens_application_log_directory(
     application.log_path = tmp_path / "logs" / "autocoding-agent.log"  # type: ignore[attr-defined]
     opened: list[Path] = []
     monkeypatch.setattr(
-        "autocoding_agent.interfaces.desktop_ui.os.startfile",
+        "autocoding_agent.interfaces.desktop.workspace.os.startfile",
         lambda path: opened.append(Path(path)),
     )
     client = DesktopClient(root, application)  # type: ignore[arg-type]
@@ -1740,7 +1945,7 @@ def test_approval_buttons_route_exact_session_and_rejection_reason(
     client._show_approval(session)
     operations.pop(0)()
     monkeypatch.setattr(
-        "autocoding_agent.interfaces.desktop_ui.simpledialog.askstring",
+        "autocoding_agent.interfaces.desktop.workspace.simpledialog.askstring",
         lambda *_args, **_kwargs: "先只给方案",
     )
     client._reject()
@@ -1762,6 +1967,56 @@ def test_busy_window_waits_for_safe_close(root: tk.Toplevel) -> None:
     assert root.winfo_exists()
     assert client._close_after_stop
     assert "等待当前操作" in client.status_var.get()
+
+
+def test_incident_summary_previews_database_rows_and_details_show_all(root, tmp_path):
+    from test_incident_query_report import report_session
+
+    incident = report_session(tmp_path)
+    incident.last_decision.recommended_actions = ["核对实际状态。" * 210]
+    client = DesktopClient(root, FakeApplication(), FakeIncidentApplication([incident]),
+                           workspace_service=FakeWorkspaceService(tmp_path))
+    client._select_flow(FlowKind.INCIDENT)
+    client.session_id = incident.id
+    client._render_incident_session(incident)
+    text = client.transcript.get("1.0", "end")
+    assert "数据库查询证据" in text and "order-4" in text and "order-3" not in text
+    assert "A|B ↵ C" in text and "&#124;" not in text and "<待录入>" in text
+    assert "（未留存）" in text and "NULL" in text
+    client._toggle_incident_details()
+    text = client.transcript.get("1.0", "end")
+    assert "order-3" in text and "仅在诊断详情显示" in text
+
+
+def test_reopened_conversation_keeps_rows_on_original_report(root, tmp_path):
+    from test_incident_query_report import report_session
+
+    incident = report_session(tmp_path)
+    report = ChatMessage(role=MessageRole.ASSISTANT, content="上一轮订单诊断总结")
+    incident.messages = [report, ChatMessage(role=MessageRole.USER, content="继续查另一个编号"),
+                         ChatMessage(role=MessageRole.ASSISTANT, content="新一轮需要什么编号？")]
+    audit = incident.events[0]
+    incident.events.extend([
+        AgentEvent(type=EventType.TASK_COMPLETED, message="交付报告", data={
+            "cycle_number": 1, "report_message_index": 0,
+            "query_evidence_refs": [{"event_id": audit.id, "query_name": "check_order"}],
+        }),
+        AgentEvent(type=EventType.TASK_REOPENED, message="继续只读调查"),
+    ])
+    incident.cycle_number = 2
+    incident.status = IncidentStatus.NEEDS_INPUT
+    incident.last_decision = None
+    client = DesktopClient(root, FakeApplication(), FakeIncidentApplication([incident]),
+                           workspace_service=FakeWorkspaceService(tmp_path))
+    client._select_flow(FlowKind.INCIDENT)
+    client.session_id = incident.id
+    client._render_incident_session(incident)
+    entries = client._transcript_entries
+    assert entries[0][1].startswith(report.content) and "order-4" in entries[0][1]
+    assert all("order-4" not in text for _, text in entries[1:])
+    client._toggle_incident_details()
+    assert "order-3" in client._transcript_entries[0][1]
+    assert "order-3" not in report.content
 
 
 def test_incident_summary_details_and_manual_repair_entry(
@@ -1879,6 +2134,66 @@ def test_incident_repair_button_only_for_completed_diagnosis(
     assert not operations and not application.calls
 
 
+def test_explicit_solution_selection_routes_completed_diagnosis(root, tmp_path, monkeypatch):
+    incident = IncidentSession(
+        workspace=str(tmp_path), problem="ERP 过账", status=IncidentStatus.COMPLETED,
+        last_decision=IncidentDecision(status=IncidentStatus.COMPLETED, message="原因已定位",
+            diagnosis="Oracle 连接失败", recommended_actions=["改用托管驱动"]),
+    )
+    incidents = FakeIncidentApplication([incident])
+    client = DesktopClient(root, FakeApplication(), incidents,
+                           workspace_service=FakeWorkspaceService(tmp_path))
+    client._select_flow(FlowKind.INCIDENT)
+    client.session_id = incident.id
+    client._render_incident_session(incident)
+    handoffs = []
+    monkeypatch.setattr(client, "_start_incident_remediation",
+                        lambda number: handoffs.append(number) or True)
+    operations = _capture_operation(client)
+    client.prompt_input.insert("1.0", "执行方案2")
+    client._send_message()
+    assert not handoffs and not operations and "序号" in client.status_var.get()
+    client.prompt_input.delete("1.0", "end")
+    client.prompt_input.insert("1.0", "执行方案1")
+    client._send_message()
+    assert handoffs == [1] and not operations
+    client.prompt_input.insert("1.0", "不要执行方案1")
+    client._send_message()
+    operations.pop()()
+    assert incidents.calls == [("send", incident.id, "不要执行方案1")]
+
+
+def test_reopened_selection_offers_read_only_recheck(root, tmp_path):
+    report = ChatMessage(role=MessageRole.ASSISTANT,
+                         content="异常总结\n连接失败\n\n解决方案\n1. 替换驱动\n2. 配置客户端")
+    recorded = AgentEvent(type=EventType.DECISION_RECORDED, message="诊断完成", command_id="cmd",
+                          data={"decision_type": "completed", "completion_kind": "diagnosis"})
+    completed = AgentEvent(type=EventType.TASK_COMPLETED, message="完成", command_id="cmd",
+                           data={"cycle_number": 1})
+    incident = IncidentSession(
+        workspace=str(tmp_path), problem="ERP 过账", status=IncidentStatus.NEEDS_INPUT,
+        cycle_number=2, cycle_objective="执行方案1", events=[recorded, completed],
+        messages=[report, ChatMessage(role=MessageRole.USER, content="执行方案1"),
+                  ChatMessage(role=MessageRole.ASSISTANT, content="请确认 SQTDB 的目标实例。")],
+    )
+    incidents = FakeIncidentApplication([incident])
+    client = DesktopClient(root, FakeApplication(), incidents,
+                           workspace_service=FakeWorkspaceService(tmp_path))
+    client._select_flow(FlowKind.INCIDENT)
+    client.session_id = incident.id
+    client._render_incident_session(incident)
+    assert not incident.can_remediate and incident.previous_solution_choice == (1, "替换驱动")
+    assert client.remediation_button.cget("text") == "重新核对方案 1"
+    assert client.remediation_button.winfo_manager() == "grid"
+    operations = _capture_operation(client)
+    client.remediation_button.invoke()
+    operations.pop()()
+    assert incidents.calls == [("send", incident.id, "重新核对上一轮方案 1")]
+    assert client.flow == FlowKind.INCIDENT and not incident.can_remediate
+    incident.messages.append(ChatMessage(role=MessageRole.USER, content="切换到其他页面"))
+    assert incident.solution_to_recheck is None
+
+
 def test_stop_button_records_once_and_waits_for_worker(root, monkeypatch):
     session = _session(AgentStatus.NEEDS_INPUT)
     application = FakeApplication([session])
@@ -1968,7 +2283,7 @@ def test_background_error_and_git_preview_wait_for_page_selection(root, tmp_path
                            workspace_service=FakeWorkspaceService(tmp_path))
     child = client._open_task_window()
     errors, previews = [], []
-    monkeypatch.setattr("autocoding_agent.interfaces.desktop_ui.messagebox.showerror",
+    monkeypatch.setattr("autocoding_agent.interfaces.desktop.workspace.messagebox.showerror",
                         lambda *args, **kwargs: errors.append(args))
     client._publish_git = previews.append
     client._result_queue.put(("error", RuntimeError("后台错误")))
@@ -2054,6 +2369,8 @@ def test_approval_display_and_version_stay_with_each_conversation(root, tmp_path
         session.pending_approval = ApprovalRequest(
             scope=ApprovalScope.VERIFY, reason=f"方案 {i}", proposed_actions=[f"验证目标 {i}"],
         )
+        # 两页均处于真实的验证审批阶段，独立持有对应版本。
+        session.task_state = TaskState.WAITING_VERIFY_APPROVAL
         session.pending_approval_snapshot = snapshot_approval(session, session.pending_approval)
     app = FakeApplication(sessions)
     client = DesktopClient(root, app, workspace_service=FakeWorkspaceService(tmp_path))
@@ -2296,7 +2613,8 @@ def test_history_measures_long_titles_once_per_width(root: tk.Toplevel, monkeypa
     session = _session()
     session.goal = "请核对字段、标准和异常日志。" * 220
     client = DesktopClient(root, FakeApplication([session]))
-    client._recent_sessions = [session]
+    from autocoding_agent.core.session_history import SessionSummary
+    client._recent_sessions = [SessionSummary.from_session(session)]
     client._history_label_cache.clear()
     real = font.Font.measure
     lengths = []
@@ -2327,7 +2645,7 @@ def test_text_file_selection_and_history_use_message_copy(root, tmp_path, monkey
 
     source = tmp_path / "诊断.log"
     source.write_text("工位 23 的结果已保存", encoding="utf8")
-    monkeypatch.setattr("autocoding_agent.interfaces.desktop_ui.filedialog.askopenfilenames",
+    monkeypatch.setattr("autocoding_agent.interfaces.desktop.workspace.filedialog.askopenfilenames",
                         lambda **_: (str(source),))
     app = DevelopmentApp()
     incident = FakeIncidentApplication()

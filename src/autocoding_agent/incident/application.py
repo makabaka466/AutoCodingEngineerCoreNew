@@ -15,24 +15,29 @@ from autocoding_agent.adapters.workspace_snapshot import GitWorkspaceObserver
 from autocoding_agent.config import Settings, get_settings
 from autocoding_agent.core.artifacts.models import ArtifactRecord
 from autocoding_agent.core.artifacts.recorder import ArtifactRecorder
-from autocoding_agent.core.models import AgentEvent, MessageAttachment
-from autocoding_agent.core.progress import ProgressSink
-from autocoding_agent.core.recovery.models import RecoveryAction, RecoveryScanResult
-from autocoding_agent.core.runtime.models import RuntimeRunRecord
+from autocoding_agent.core.session_history import SessionSummary, project_summaries
 from autocoding_agent.core.state_machine.machine import AgentStateMachine
-from autocoding_agent.datasources import DataSourceService, TaskDatabaseAccess
 from autocoding_agent.git_version import GitTarget, GitVersionService
 from autocoding_agent.incident.capability_store import IncidentCapabilityStore
-from autocoding_agent.incident.engine import IncidentEngine
-from autocoding_agent.incident.models import IncidentOutcome, IncidentSession
+from autocoding_agent.incident.flow import IncidentEngine
 from autocoding_agent.incident.recovery import IncidentRecoveryManager
 from autocoding_agent.knowledge_rag.ports import KnowledgeRetriever
 from autocoding_agent.knowledge_rag.service import build_configured_rag_service
+from autocoding_agent.model.conversation.message import MessageAttachment
+from autocoding_agent.model.incident.outcome import IncidentOutcome
+from autocoding_agent.model.incident.session import IncidentSession
+from autocoding_agent.model.runtime.activity import RuntimeRunRecord
+from autocoding_agent.model.task.event import AgentEvent
+from autocoding_agent.model.task.recovery import RecoveryAction, RecoveryScanResult
 from autocoding_agent.observability import configure_file_logging
 from autocoding_agent.ports.database import DatabaseReader
 from autocoding_agent.ports.hermes_skills import HermesSkillService
 from autocoding_agent.ports.structured_runtime import StructuredRuntime
-from autocoding_agent.workspace_config import WorkspaceConfigStore
+from autocoding_agent.services.database.datasource import DataSourceService
+from autocoding_agent.services.database.task_access import TaskDatabaseAccess
+from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.services.task.progress import ProgressSink
+from autocoding_agent.workspace_config import WorkspaceConfigStore, WorkspaceProject
 from autocoding_agent.workspace_knowledge import PROJECT_KNOWLEDGE_ROOT
 
 
@@ -97,6 +102,7 @@ class IncidentApplication:
                 for item in WorkspaceConfigStore(self._data_dir).list_projects()
             )
         if configured:
+            validate_user_source_paths(workspace, problem + "\n" + (page_hint or ""))
             try:
                 self.sync_git(workspace, session_id=session_id, progress_sink=progress_sink)
             except QueuedTaskStopped:
@@ -130,6 +136,23 @@ class IncidentApplication:
             progress_sink=progress_sink,
         )
 
+    def request_finish_trace(
+        self, session_id: str, *, expected_cycle: int | None = None,
+        expected_version: int | None = None,
+    ) -> None:
+        self._engine.request_finish_trace(
+            session_id, expected_cycle=expected_cycle, expected_version=expected_version,
+        )
+
+    def finish_trace(
+        self, session_id: str, *, command_id: str | None = None, expected_cycle: int | None = None,
+        expected_version: int | None = None, progress_sink: ProgressSink | None = None,
+    ) -> IncidentOutcome:
+        return self._engine.finish_trace(
+            session_id, command_id=command_id, expected_cycle=expected_cycle,
+            expected_version=expected_version, progress_sink=progress_sink,
+        )
+
     def request_stop(self, session_id: str) -> None:
         """记录可恢复停止请求，不取消任务或撤销已完成的操作。"""
         self._engine.request_stop(session_id)
@@ -139,9 +162,16 @@ class IncidentApplication:
         session_id: str,
         action: RecoveryAction | str = RecoveryAction.READ_ONLY_INSPECT,
         *,
+        message: str = "",
+        attachments: list[MessageAttachment] | None = None,
+        command_id: str | None = None,
+        expected_version: int | None = None,
         progress_sink: ProgressSink | None = None,
     ) -> IncidentOutcome:
-        return self._engine.resume(session_id, action, progress_sink=progress_sink)
+        return self._engine.resume(
+            session_id, action, message=message, attachments=attachments, command_id=command_id,
+            expected_version=expected_version, progress_sink=progress_sink,
+        )
 
     def cancel(
         self,
@@ -156,6 +186,9 @@ class IncidentApplication:
 
     def get_session(self, session_id: str) -> IncidentSession:
         return self._engine.get_session(session_id)
+
+    def list_project_history(self, project: WorkspaceProject) -> list[SessionSummary]:
+        return project_summaries(self._engine.sessions, project)
 
     def list_sessions(self) -> list[IncidentSession]:
         return self._engine.list_sessions()
@@ -238,9 +271,10 @@ def build_incident_application(
         ),
         artifact_recorder=artifact_recorder,
         max_hermes_skill_rounds=configured.hermes_skill_max_rounds,
-    )
-    engine.scheduler = ExecutionScheduler(configured.data_dir, configured.max_concurrent_tasks)
-    engine.database_access = TaskDatabaseAccess(
-        DataSourceService(configured), selected_database, selected_reference,
+        scheduler=ExecutionScheduler(configured.data_dir, configured.max_concurrent_tasks),
+        database_access=TaskDatabaseAccess(
+            DataSourceService(configured), selected_database, selected_reference,
+        ),
+        stop_control=sessions.database,
     )
     return IncidentApplication(engine, log_path, recovery_scan, configured.data_dir, git_targets)

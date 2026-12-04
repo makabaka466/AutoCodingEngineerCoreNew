@@ -44,6 +44,14 @@ class SendMessage(BaseModel):
 class ResumeTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version: int | None = Field(description="当前版本；尚未建立领域会话时为 null。", ge=0)
+    message: Text | None = Field(default=None, description="可选，恢复异常调查时补充的现场材料。")
+
+
+class FinishTraceTask(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: int = Field(ge=0, description="已查看的异常任务版本。")
+    cycle_number: int = Field(ge=1, description="已确认直接原因的调查轮次。")
+    job_id: UUID | None = Field(default=None, description="正在运行的调查操作 ID。")
 
 
 class StopTask(BaseModel):
@@ -55,6 +63,9 @@ class RemediateTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version: int = Field(ge=0, description="已审阅的诊断任务版本。")
     cycle_number: int = Field(ge=1, description="已审阅的诊断轮次。")
+    solution_number: int | None = Field(
+        default=None, ge=1, strict=True, description="选择该轮报告中的方案序号，从 1 开始。"
+    )
 
 
 class ApprovalAction(BaseModel):
@@ -146,7 +157,16 @@ def create_app(config: ServerConfig) -> FastAPI:
 
     @app.post("/v1/tasks/{task_id}/resume", status_code=202)
     def resume(task_id: UUID, body: ResumeTask, owner: User, key: Key):
-        return service.submit(owner, str(task_id), key, "resume", body.model_dump(mode="json"))
+        payload = {"expected_version": body.expected_version}
+        if body.message:
+            payload["message"] = body.message
+        return service.submit(owner, str(task_id), key, "resume", payload)
+
+    @app.post("/v1/tasks/{task_id}/finish-trace", status_code=202)
+    def finish_trace(task_id: UUID, body: FinishTraceTask, owner: User, key: Key):
+        return service.submit(
+            owner, str(task_id), key, "finish_trace", body.model_dump(mode="json"),
+        )
 
     @app.post("/v1/tasks/{task_id}/remediation", status_code=202)
     def remediation(task_id: UUID, body: RemediateTask, owner: User, key: Key):

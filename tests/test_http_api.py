@@ -79,6 +79,25 @@ def applications(config, *decisions, incident_decisions=()):
             "incident": build_incident_application(settings, runtime=incident_runtime)}, runtime
 
 
+@pytest.mark.parametrize("workflow", ["development", "incident"])
+def test_wrong_source_copy_prompts_before_starting_a_task(configured, workflow):
+    workspace = configured.projects["demo"].workspace
+    wrong_file = workspace.parent / "workspace-copy" / "StorageScan.cs"
+    apps, _ = applications(configured)
+    with pytest.raises(ValueError, match="修改工作目录"):
+        apps[workflow].start(workspace, str(wrong_file))
+    assert not apps[workflow].list_sessions()
+
+    client = TestClient(create_app(configured))
+    payload = {"workflow": workflow, "project_id": "demo", "message": str(wrong_file)}
+    response = client.post("/v1/tasks", headers=headers(), json=payload)
+    assert response.status_code == 422 and "工作目录" in response.json()["detail"]
+    assert str(workspace) not in response.json()["detail"]
+    assert not QueueStore(configured.data_dir).claim()
+    payload["message"] = str(workspace / "StorageScan.cs")
+    assert client.post("/v1/tasks", headers=headers(), json=payload).status_code == 202
+
+
 def test_http_auth_scope_and_input_boundaries(configured):
     client = TestClient(create_app(configured))
     assert client.get("/healthz").status_code == 200

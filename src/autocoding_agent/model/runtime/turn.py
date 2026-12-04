@@ -1,0 +1,40 @@
+"""运行模式、模型输入及用量。"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+from autocoding_agent.model.conversation.message import ChatMessage
+
+
+class AgentMode(StrEnum):
+    INSPECT = "inspect"
+    IMPLEMENT = "implement"
+    VERIFY = "verify"
+
+
+class AgentUsage(BaseModel):
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cost_usd: float | None = None
+    duration_ms: int | None = None
+    turns: int | None = None
+
+
+class RuntimeTurn(BaseModel):
+    session_id: str
+    runtime_session_id: str | None = None
+    workspace: str
+    user_message: str
+    history: list[ChatMessage] = Field(default_factory=list)
+    mode: AgentMode
+    system_prompt: str
+    tools: list[str]
+    allowed_tools: list[str]
+    permission_mode: str = "dontAsk"
+    capability_dir: str | None = None
+    additional_dirs: list[str] = Field(default_factory=list, max_length=5)
+    attachment_paths: list[str] = Field(default_factory=list, max_length=5)

@@ -5,25 +5,22 @@ from __future__ import annotations
 import json
 from typing import Protocol
 
-from autocoding_agent.core.approval_execution import audit_implementation, report_text
 from autocoding_agent.core.artifacts.models import (
     ArtifactRecord,
     ArtifactType,
     WorkspaceSnapshot,
 )
-from autocoding_agent.core.audit.models import DecisionRecord
-from autocoding_agent.core.hermes import HermesSkillObservation
-from autocoding_agent.core.models import (
-    AgentDecision,
-    AgentEvent,
-    AgentMode,
-    AgentSession,
-    ApprovalScope,
-    EventType,
-)
-from autocoding_agent.core.runtime.models import RuntimeRunRecord
-from autocoding_agent.core.workflow import assessment_text
+from autocoding_agent.model.approval.proposal import ApprovalScope
+from autocoding_agent.model.audit.decision import DecisionRecord
+from autocoding_agent.model.development.decision import AgentDecision
+from autocoding_agent.model.development.session import AgentSession
+from autocoding_agent.model.knowledge.hermes import HermesSkillObservation
+from autocoding_agent.model.runtime.activity import RuntimeRunRecord
+from autocoding_agent.model.runtime.turn import AgentMode
+from autocoding_agent.model.task.event import AgentEvent, EventType
 from autocoding_agent.ports.artifact_store import ArtifactStore
+from autocoding_agent.services.approval.snapshot import audit_implementation, report_text
+from autocoding_agent.services.investigation.assessment import assessment_text
 
 
 class WorkspaceObserver(Protocol):

@@ -8,6 +8,7 @@ from pathlib import Path
 from autocoding_agent.application import AgentApplication, build_application
 from autocoding_agent.core.models import AgentStatus, ApprovalScope, MessageRole
 from autocoding_agent.core.progress import PROGRESS_LABELS, ProgressEvent
+from autocoding_agent.core.recovery.context import public_message_text
 from autocoding_agent.core.workflow import RESULT_LABELS, assessment_text
 from autocoding_agent.interfaces.proposal_presentation import format_approval_details
 
@@ -70,7 +71,7 @@ def main() -> None:
         for item in session.messages:
             role = "user" if item.role == MessageRole.USER else "assistant"
             with st.chat_message(role):
-                st.markdown(item.content)
+                st.markdown(public_message_text(session, item))
 
         if session.task_analysis:
             st.text(session.task_analysis.display_text(compact=True))

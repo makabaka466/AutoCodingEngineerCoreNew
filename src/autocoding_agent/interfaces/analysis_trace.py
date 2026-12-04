@@ -216,6 +216,30 @@ class AnalysisTrace:
                                                   ("next_step", "下一步")) if report.get(key))
             if not detail:
                 detail = "模型未提供分项小结。\n" + summary
+        elif kind == "decision_recorded" and isinstance(data.get("trace"), dict):
+            trace = data["trace"]
+            source, title = "宿主核验", "异常原因溯源"
+            summary = public_text(trace.get("root_cause") or trace.get("direct_cause"), 240)
+            if trace.get("cause_status") == "local_confirmed":
+                lines = [f"本地根因：{public_text(trace.get('root_cause'), 650)}"]
+                evidence_groups = (("evidence", "依据"), ("root_evidence", "依据"))
+            else:
+                lines = [f"{label}：{public_text(trace[name], 650)}" for name, label in (
+                    ("direct_cause", "直接原因"), ("root_cause", "上游根因"),
+                    ("next_step", "待查线索"),
+                ) if trace.get(name)]
+                evidence_groups = (("evidence", "直接证据"), ("root_evidence", "上游证据"))
+            seen = set()
+            for name, label in evidence_groups:
+                for ref in (trace.get(name) or [])[:8]:
+                    if isinstance(ref, dict) and ref.get("verified"):
+                        key = (label, str(ref.get("event_id")), str(ref.get("reference")))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        lines.append(f"{label}：{public_text(ref.get('reference'), 250)}"
+                                     f" · 记录 {public_text(ref.get('event_id'), 120)[:8]}")
+            detail = "\n".join(lines)
         elif kind == "decision_recorded" and data.get("assessment"):
             try:
                 assessment = WorkflowAssessment.model_validate(data["assessment"])

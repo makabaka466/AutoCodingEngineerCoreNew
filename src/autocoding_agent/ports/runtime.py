@@ -3,14 +3,19 @@
 from collections.abc import Callable
 from typing import Protocol
 
-from autocoding_agent.core.models import RuntimeResult, RuntimeTurn
-from autocoding_agent.core.runtime.models import RuntimeActivity
+from autocoding_agent.model.runtime.activity import RuntimeActivity
+from autocoding_agent.model.runtime.result import RuntimeResult
+from autocoding_agent.model.runtime.turn import RuntimeTurn
 
 RuntimeEventSink = Callable[[RuntimeActivity], None]
 
 
 class RuntimeInterruptedError(RuntimeError):
     """The host intentionally interrupted an active Runtime process."""
+
+
+class RuntimeTurnTimeoutError(RuntimeError):
+    """The runtime exceeded the configured deadline for one model turn."""
 
 
 class RuntimePolicyBlockedError(RuntimeError):

@@ -78,7 +78,9 @@ $nextJob = Invoke-RestMethod -Method Post -Uri "$apiBase/v1/tasks/$($job.task_id
 ## 诊断后手动进入异常处理
 
 只有诊断任务的 `can_remediate=true` 时才显示入口。诊断结果、原因和解决方向可从 `summary`
-及 `result` 读取。用户决定进入后，把当前 `version`、`cycle_number` 原样提交：
+及 `result` 读取。用户决定进入后，把当前 `version`、`cycle_number` 原样提交。
+用户明确选择某项时，传入可选整数 `solution_number`（从 1 开始，顺序对应本轮
+`result.recommended_actions`）。相同轮次的不同选项不会复用同一个已提交选择。
 
 ```powershell
 $task = Invoke-RestMethod -Uri "$apiBase/v1/tasks/$($job.task_id)" -Headers $headers
@@ -171,6 +173,10 @@ HEAD 与远端分支后再人工处理。若本地恰好只有一个待推送提
 
 查询任务返回 `state`、`version`、`cycle_number`、`summary`、`result`、
 `pending_approval`、`can_remediate`、最近 100 条非系统消息及最新操作。
+`available_actions` 给出本次读取时可用的发送、停止、只读恢复、审批、重新核对和诊断交接动作。
+其中 `can_recheck_approval` 表示应通过对话要求只读核对方案；
+`solution_to_recheck` 是旧诊断已选但仍需只读确认的序号，可通过对话要求复核。
+提交审批和交接时仍应带上版本及对应的方案标识或轮次。
 追加消息必须提交刚读到的 `expected_version`。版本变化返回 409，重新查询并判断是否仍应发送。
 任务和操作只允许原 Token 对应的用户读取，且用户需仍有项目访问权。配置撤销后未执行的
 操作也会在 Worker 阶段再次检查。普通消息永远不会替代修改审批。
@@ -183,6 +189,11 @@ $resumeHeaders = @{ Authorization = "Bearer $apiToken"; 'Idempotency-Key' = [gui
 $resume = @{ expected_version = $task.version } | ConvertTo-Json
 $recoveryJob = Invoke-RestMethod -Method Post -Uri "$apiBase/v1/tasks/$($job.task_id)/resume" -Headers $resumeHeaders -ContentType 'application/json' -Body $resume
 ```
+
+已暂停或等待恢复的异常调查可以在同一请求中附带 `message`，例如
+`{"expected_version":12,"message":"首次失败发生在仓位修改页，提示没有有效包装明细。"}`。
+补充内容随本次只读恢复保存到原会话。只传 `expected_version` 将继续当前调查。
+HTTP 接口接收文字，桌面恢复输入框还可粘贴图片、选择已有材料文件。
 
 排队中断之前尚未被领取的操作仍会在 Worker 重启后执行。修改过程如果中断，既有引擎的
 恢复规则继续适用；服务不会自动重放写操作。若审批的领域命令回执已落盘而队列尚未确认，
@@ -206,3 +217,18 @@ Worker 与桌面复用项目数据源路由。将项目配置的 `knowledge_proj
 
 任务详细快照和领域 outcome 增加 entry/ investigation_entry 及 entry_history，展示入口种类、状态、路径和简短依据。
 原有 HTTP 路由、身份认证和可靠执行接口不变。新诊断转修复绑定诊断 revision；诊断被更新后旧审批会被拒绝，运行中的任务在执行边界暂停。客户端应刷新任务详情，不重试失效的审批。
+
+
+### 诊断结论与查询证据
+
+`GET /v1/tasks/{task_id}` 的 `trace.cause_status` 可为 `local_confirmed`（本地根因）、`needs_upstream`（仍需追查）或 `upstream_confirmed`（上游根因）。旧快照和证据尚不足的调查允许为空。
+
+异常任务的 `result.query_evidence` 列出本周期已成功执行的业务查询。每项带有 `event_id`、查询名称、数据源、`returned_rows`、`truncated`、`sample` 和 `cited`。客户端在结论摘要展示 `cited=true` 的记录，在详情中也可查看仅执行的查询。旧归档无法区分引用关系时，`cited` 为 `null`。同名查询按执行事件和数据源分别展示。
+
+按 `sample.columns` 的顺序读取 `sample.rows`。已保存的零行结果可以显示空表。样本缺失时 `sample` 为 `null`，仍可核对当时的返回行数。`truncated` 表示数据库结果截断，`sample.sample_truncated` 表示有界样本缩短了行、列或单元格。读取报告沿用任务归属校验，通用事件和消息正文不存放样本行值。
+
+### 结束上游追查
+
+异常任务详情返回 `trace_budget_exhausted` 和 `trace`。后者包含可公开的直接原因、上游根因、下一步和已核对的证据引用。客户端依据 `available_actions.can_finish_trace` 展示“结束追查并生成方案”。预算暂停时用原有 `resume` 操作继续调查；此时按钮“取消”调用结束追查接口。
+
+`POST /v1/tasks/{task_id}/finish-trace` 需要鉴权、`Idempotency-Key`、当前 `expected_version` 和 `cycle_number`。任务正在执行时同时传入当前 `job_id`，Worker 在安全边界结束上游调查。等待补充或预算暂停时省略 `job_id`，由队列提交收束操作。响应为 HTTP 202，刷新任务可查看按已确认原因形成的方案和开发交接动作。

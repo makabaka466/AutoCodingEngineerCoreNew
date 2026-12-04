@@ -1,0 +1,1448 @@
+"""开发主流程：只读调查、方案审批、实施、验证和任务恢复。"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Callable
+from pathlib import Path
+from uuid import uuid4
+
+from autocoding_agent.adapters.capability_store import CapabilityStore
+from autocoding_agent.adapters.execution_scheduler import (
+    ExecutionScheduler,
+    exclusive_task,
+    scheduled_turn,
+)
+from autocoding_agent.core.artifacts.recorder import ArtifactRecorder
+from autocoding_agent.core.audit.recorder import DecisionRecorder
+from autocoding_agent.core.handlers import (
+    HandlerContext,
+    HandlerRegistry,
+    ImplementHandler,
+    InspectHandler,
+    VerifyHandler,
+)
+from autocoding_agent.core.policies import ExecutionPolicy
+from autocoding_agent.core.search_policy import (
+    MAX_SEARCH_REPAIR_ROUNDS,
+    search_policy_pause_message,
+    search_policy_repair_prompt,
+)
+from autocoding_agent.core.state_machine.machine import AgentStateMachine, StaleTaskVersion
+from autocoding_agent.incident_attachments import (
+    IncidentAttachmentError,
+    message_with_attachments,
+    validate_attachments,
+)
+from autocoding_agent.knowledge_rag.models import KnowledgeDomain
+from autocoding_agent.knowledge_rag.ports import KnowledgeRetriever
+from autocoding_agent.model.approval.proposal import ApprovalScope
+from autocoding_agent.model.audit.decision import ChangeExplanation
+from autocoding_agent.model.common import utc_now
+from autocoding_agent.model.conversation.message import (
+    ChatMessage,
+    MessageAttachment,
+    MessageRole,
+)
+from autocoding_agent.model.development.decision import AgentDecision, AgentStatus
+from autocoding_agent.model.development.outcome import AgentOutcome
+from autocoding_agent.model.development.session import AgentSession
+from autocoding_agent.model.investigation.assessment import RESULT_LABELS, WorkflowAssessment
+from autocoding_agent.model.investigation.entry import InvestigationEntry
+from autocoding_agent.model.runtime.activity import RunStatus, RuntimeRunRecord
+from autocoding_agent.model.runtime.turn import AgentMode
+from autocoding_agent.model.task.event import AgentEvent, EventType
+from autocoding_agent.model.task.progress import ProgressEvent, ProgressPhase, ProgressWorkflow
+from autocoding_agent.model.task.recovery import RecoveryAction
+from autocoding_agent.model.task.state import AgentCommand, AgentCommandType, TaskState
+from autocoding_agent.ports.database import DatabaseReader, QueryStageError
+from autocoding_agent.ports.hermes_skills import HermesSkillService
+from autocoding_agent.ports.runtime import (
+    AgentRuntime,
+    RuntimeInterruptedError,
+    RuntimePolicyBlockedError,
+)
+from autocoding_agent.ports.session_store import SessionStore
+from autocoding_agent.services.approval.review import (
+    record_approval_gaps,
+    validate_pending_approval,
+)
+from autocoding_agent.services.approval.snapshot import (
+    approval_changes,
+    approval_file_changes,
+    report_text,
+    snapshot_approval,
+)
+from autocoding_agent.services.database.task_access import TaskDatabaseAccess
+from autocoding_agent.services.development.decisions import (
+    PolicyViolation,
+    assess_decision,
+    bind_answered_entry,
+    close_query_budget,
+    normalize_decision,
+    validate_decision,
+    validate_remediation_proposal,
+)
+from autocoding_agent.services.development.implementation_audit import ImplementationAudit
+from autocoding_agent.services.development.prompting import (
+    build_phase_prompt,
+    clarification_reply,
+    entry_confirmation_message,
+)
+from autocoding_agent.services.development.queries import DevelopmentQueries
+from autocoding_agent.services.investigation.assessment import assessment_progress_text
+from autocoding_agent.services.investigation.entry_verification import (
+    accept_entry,
+    entry_repair_prompt,
+    entry_verification_gaps,
+)
+from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.services.knowledge.hermes_consultation import (
+    HermesConsultationCoordinator,
+)
+from autocoding_agent.services.knowledge.retrieval import retrieve_knowledge_context
+from autocoding_agent.services.model_runtime.lifecycle import RuntimeLifecycle, merge_usage
+from autocoding_agent.services.task.command_receipts import (
+    command_already_completed,
+    complete_command,
+)
+from autocoding_agent.services.task.progress import ProgressSink, emit_progress
+from autocoding_agent.services.task.recovery_context import RECOVERY_CHOICES, recovery_context
+from autocoding_agent.services.task.stop_control import StopControl
+from autocoding_agent.skills import SkillRegistry
+
+logger = logging.getLogger("autocoding_agent.core.engine")
+
+
+class AgentEngine:
+    """编排一段可审计的软件开发对话。
+
+    主流程：
+    1. 根据 inspect、implement 或 verify 模式进入对应状态；
+    2. 准备项目知识，并在实施前按需保存代码基线；
+    3. 在可持久化的 Runtime Run 中执行当前状态 Handler；
+    4. 校验并记录模型的结构化决策；
+    5. 按模型请求调用受限的 Hermes 或只读 SQL 等宿主能力；
+    6. 等待用户补充/审批、进入下一次模型调用，或者持久化完成结果。
+
+    Runtime 记账和知识检索由共享组件处理；本类只保留审批、修改和恢复等开发领域决策。
+    """
+
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        sessions: SessionStore,
+        capabilities: CapabilityStore,
+        skills: SkillRegistry,
+        policy: ExecutionPolicy,
+        model: str,
+        state_machine: AgentStateMachine | None = None,
+        handlers: HandlerRegistry | None = None,
+        decision_recorder: DecisionRecorder | None = None,
+        artifact_recorder: ArtifactRecorder | None = None,
+        database: DatabaseReader | None = None,
+        database_reference: str | None = None,
+        max_query_rounds: int = 2,
+        max_replan_rounds: int = 2,
+        owner_id: str | None = None,
+        knowledge_retriever: KnowledgeRetriever | None = None,
+        hermes_skills: HermesSkillService | None = None,
+        max_hermes_skill_rounds: int = 1,
+        source_incident_current: Callable[[AgentSession], bool] | None = None,
+        *,
+        database_access: TaskDatabaseAccess | None = None,
+        scheduler: ExecutionScheduler | None = None,
+        stop_control: StopControl | None = None,
+    ) -> None:
+        if max_query_rounds < 1 or max_query_rounds > 5:
+            raise ValueError("max_query_rounds must be between 1 and 5")
+        if max_replan_rounds < 1 or max_replan_rounds > 10:
+            raise ValueError("max_replan_rounds must be between 1 and 10")
+        if max_hermes_skill_rounds < 1 or max_hermes_skill_rounds > 2:
+            raise ValueError("max_hermes_skill_rounds must be between 1 and 2")
+        self.runtime = runtime
+        self.sessions = sessions
+        self.capabilities = capabilities
+        self.skills = skills
+        self.policy = policy
+        self.model = model
+        self.state_machine = state_machine or AgentStateMachine()
+        self.handlers = handlers or HandlerRegistry(
+            [
+                InspectHandler(runtime, policy),
+                ImplementHandler(runtime, policy),
+                VerifyHandler(runtime, policy),
+            ]
+        )
+        self.decision_recorder = decision_recorder or DecisionRecorder()
+        self.artifact_recorder = artifact_recorder
+        self.database = database
+        self.database_reference = database_reference
+        self.database_access = (database_access if database_access is not None
+                                else TaskDatabaseAccess(None, database, database_reference))
+        self.scheduler = scheduler
+        # 兼容直接用旧 SQLite 仓储构造引擎的调用者；应用工厂显式注入停止标记存储。
+        self.stop_control = stop_control if stop_control is not None else getattr(
+            sessions, "database", None,
+        )
+        self.max_query_rounds = max_query_rounds
+        self.max_replan_rounds = max_replan_rounds
+        self.owner_id = owner_id or str(uuid4())
+        self.runtime_lifecycle = RuntimeLifecycle(
+            workflow=ProgressWorkflow.DEVELOPMENT,
+            owner_id=self.owner_id,
+            save=self.sessions.save,
+            error_factory=PolicyViolation,
+            record_test_commands=True,
+            stop_requested=self._stop_requested,
+        )
+        self.knowledge_retriever = knowledge_retriever
+        self.hermes = HermesConsultationCoordinator(hermes_skills, artifact_recorder)
+        self.max_hermes_skill_rounds = max_hermes_skill_rounds
+        self.source_incident_current = source_incident_current
+
+    @exclusive_task
+    def start(
+        self,
+        workspace: str | Path,
+        message: str,
+        project: str | None = None,
+        *,
+        source_incident_key: str | None = None,
+        source_incident_revision: int | None = None,
+        source_solution_number: int | None = None,
+        source_entry: InvestigationEntry | None = None,
+        session_id: str | None = None,
+        progress_sink: ProgressSink | None = None,
+        attachments: list[MessageAttachment] | None = None,
+    ) -> AgentOutcome:
+        canonical = Path(workspace).expanduser().resolve(strict=True)
+        if not canonical.is_dir():
+            raise ValueError(f"Workspace is not a directory: {canonical}")
+        if not source_incident_key:
+            validate_user_source_paths(canonical, message)
+        if not message.strip():
+            raise ValueError("Task message cannot be empty.")
+        attachments = validate_attachments(attachments or [])
+        session = AgentSession(
+            id=session_id or str(uuid4()),
+            workspace=str(canonical),
+            goal=message.strip(),
+            project=project.strip() if project and project.strip() else None,
+            database_reference=self.database_reference,
+            cycle_objective=message.strip(),
+            source_incident_key=source_incident_key,
+            source_incident_revision=source_incident_revision,
+            source_solution_number=source_solution_number,
+            investigation_entry=(source_entry.model_copy(deep=True, update={
+                "state": "candidate", "evidence": [],
+                "reason": "来自诊断交接的入口，修改审批前需重新核对当前源码和数据。",
+            }) if source_entry else None),
+        )
+        session.events.append(
+            AgentEvent(
+                type=EventType.TASK_CREATED,
+                message="Created software-development task.",
+                actor="user",
+                command_id=(
+                    command := AgentCommand(
+                        task_id=session.id,
+                        type=AgentCommandType.CREATE_TASK,
+                        expected_version=session.version,
+                    )
+                ).id,
+                data={
+                    "state": session.task_state.value,
+                    "version": session.version,
+                    "owner_id": self.runtime_lifecycle.owner_id,
+                    "owner_pid": os.getpid(),
+                },
+            )
+        )
+        self.database_access.bind(session)
+        self.sessions.create(session)
+        return self._run_command(
+            session, message.strip(), AgentMode.INSPECT, command, progress_sink, attachments
+        )
+
+    @exclusive_task
+    def send(
+        self,
+        session_id: str,
+        message: str,
+        command_id: str | None = None,
+        *,
+        progress_sink: ProgressSink | None = None,
+        attachments: list[MessageAttachment] | None = None,
+    ) -> AgentOutcome:
+        session = self.sessions.load(session_id)
+        if command_already_completed(session, command_id):
+            return self._to_outcome(session)
+        if not message.strip():
+            raise ValueError("Message cannot be empty.")
+        if session.task_state == TaskState.CANCELLED:
+            raise ValueError("This task was cancelled and cannot be reopened.")
+        validate_user_source_paths(session.workspace, message)
+        attachments = validate_attachments(attachments or [])
+        # 等待审批时收到普通回复，表示用户正在修改原要求，而不是默认批准。
+        session.pending_approval = None
+        command = AgentCommand(
+            id=command_id or str(uuid4()),
+            task_id=session.id,
+            type=AgentCommandType.SUBMIT_USER_INPUT,
+            expected_version=session.version,
+        )
+        if session.task_state == TaskState.COMPLETED:
+            self._reopen_completed_cycle(session, message.strip(), command)
+        return self._run_command(
+            session, message.strip(), AgentMode.INSPECT, command, progress_sink, attachments
+        )
+
+    @staticmethod
+    def _reopen_completed_cycle(
+        session: AgentSession,
+        message: str,
+        command: AgentCommand,
+    ) -> None:
+        previous_cycle = session.cycle_number
+        previous_analysis = (session.task_analysis.model_dump(mode="json")
+                             if session.task_analysis else None)
+        session.task_analysis = None
+        session.implementation_report = None
+        session.cycle_number += 1
+        session.cycle_objective = message
+        session.cycle_query_observation_start = len(session.query_observations)
+        session.cycle_hermes_observation_start = len(session.hermes_skill_observations)
+        session.query_rounds = 0
+        session.replan_rounds = 0
+        session.status = None
+        session.last_decision = None
+        session.pending_approval = None
+        session.capability_document = None
+        session.events.append(
+            AgentEvent(
+                type=EventType.TASK_REOPENED,
+                message="Reopened the completed conversation for a new work cycle.",
+                actor=command.actor,
+                command_id=command.id,
+                data={
+                    "previous_analysis": previous_analysis,
+                    "from_cycle": previous_cycle,
+                    "to_cycle": session.cycle_number,
+                },
+            )
+        )
+
+    @exclusive_task
+    def approve(
+        self,
+        session_id: str,
+        command_id: str | None = None,
+        *,
+        progress_sink: ProgressSink | None = None,
+        expected_version: int | None = None,
+    ) -> AgentOutcome:
+        session = self.sessions.load(session_id)
+        if command_already_completed(session, command_id):
+            return self._to_outcome(session)
+        if expected_version is not None and session.version != expected_version:
+            raise StaleTaskVersion("方案已更新，请刷新并审阅当前方案后再批准。")
+        if not self._remediation_source_current(session):
+            raise ValueError("诊断依据已更新，原审批失效；请从最新诊断重新进入异常处理。")
+        approval = session.pending_approval
+        if approval is None:
+            raise ValueError("This session has no pending approval request.")
+        entry_issues = validate_pending_approval(session, approval)
+        command = AgentCommand(
+            id=command_id or str(uuid4()),
+            task_id=session.id,
+            type=AgentCommandType.GRANT_APPROVAL,
+            expected_version=session.version,
+        )
+        differences = entry_issues + approval_changes(
+            session, approval, session.pending_approval_snapshot,
+        )
+        if differences:
+            session.pending_approval = None
+            session.pending_approval_snapshot = None
+            return self._pause_at_boundary(session, command, message=(
+                "审批依据已失效，本次未执行修改或验证。\n"
+                + "\n".join(f"- {item}" for item in differences)
+                + "\n点击继续任务，ACE 将只读核对并重新生成待审方案，无需重复输入原需求。"
+            ))
+        session.approved_execution = session.pending_approval_snapshot
+        session.pending_approval_snapshot = None
+        session.pending_approval = None
+        mode = AgentMode.IMPLEMENT if approval.scope == ApprovalScope.MODIFY else AgentMode.VERIFY
+        message = (
+            f"The user approved the requested {approval.scope.value} scope for this task. "
+            "Continue from the existing investigation and execute only the exact proposal and "
+            "actions the user reviewed. If additional files or incompatible API/method changes "
+            "are needed, stop and propose them for review. Do not execute data repair SQL.\n"
+            + approval.model_dump_json(exclude_none=True)
+        )
+        return self._run_command(session, message, mode, command, progress_sink)
+
+    @exclusive_task
+    def reject(
+        self,
+        session_id: str,
+        reason: str = "",
+        command_id: str | None = None,
+        *,
+        progress_sink: ProgressSink | None = None,
+    ) -> AgentOutcome:
+        session = self.sessions.load(session_id)
+        if command_already_completed(session, command_id):
+            return self._to_outcome(session)
+        approval = session.pending_approval
+        if approval is None:
+            raise ValueError("This session has no pending approval request.")
+        expected_state = (
+            TaskState.WAITING_MODIFY_APPROVAL
+            if approval.scope == ApprovalScope.MODIFY
+            else TaskState.WAITING_VERIFY_APPROVAL
+        )
+        if session.task_state != expected_state:
+            raise ValueError(
+                f"The saved approval does not match task state {session.task_state.value}."
+            )
+        command = AgentCommand(
+            id=command_id or str(uuid4()),
+            task_id=session.id,
+            type=AgentCommandType.REJECT_APPROVAL,
+            expected_version=session.version,
+        )
+        session.pending_approval = None
+        detail = f" Reason: {reason.strip()}" if reason.strip() else ""
+        message = (
+            f"The user declined the requested {approval.scope.value} scope.{detail} "
+            "Continue without that permission and provide the best truthful alternative."
+        )
+        return self._run_command(session, message, AgentMode.INSPECT, command, progress_sink)
+
+    def _remediation_source_current(self, session: AgentSession) -> bool:
+        """在审批与执行边界核对诊断快照；已发生的副作用留给恢复流程核对。"""
+        if session.source_incident_revision is None:
+            return True  # 历史任务没有快照版本，保留原恢复/审批机制。
+        current = self.source_incident_current
+        if current is not None and current(session):
+            return True
+        session.pending_approval = None
+        session.pending_approval_snapshot = None
+        session.approved_execution = None
+        session.messages.append(ChatMessage(
+            role=MessageRole.SYSTEM,
+            content="诊断依据已变更，原方案及审批已失效；保留已执行记录，不自动回滚。",
+        ))
+        self.sessions.save(session)
+        return False
+
+    def _pause_at_boundary(
+        self, session: AgentSession, command: AgentCommand, *, message: str | None = None,
+    ) -> AgentOutcome:
+        budget_pause = message is not None
+        message = message or ("任务已暂停，已保存对话与执行记录。"
+                   "继续时先核对当前状态，不重复执行已确认完成的操作。")
+        session.last_decision = AgentDecision(status=AgentStatus.FAILED, message=message)
+        session.status = session.last_decision.status
+        session.messages.append(ChatMessage(role=MessageRole.ASSISTANT, content=message))
+        self.state_machine.transition(
+            session, TaskState.PAUSED, reason=message, actor="host" if budget_pause else "user",
+            command_id=command.id, expected_version=session.version,
+        )
+        complete_command(session, command)
+        self.sessions.save(session)
+        return self._to_outcome(session)
+
+    def request_stop(self, session_id: str) -> None:
+        """停止请求只写控制记录，工作线程负责保存最终暂停状态。"""
+        session = self.sessions.load(session_id)
+        if self.state_machine.is_terminal(session.task_state):
+            return
+        if self.stop_control is None:
+            raise ValueError("当前存储不支持持久化停止请求。")
+        self.stop_control.request_stop(session_id)
+
+    def _stop_requested(self, session_id: str) -> bool:
+        return self.stop_control is not None and self.stop_control.stop_requested(session_id)
+
+    @exclusive_task
+    def resume(
+        self,
+        session_id: str,
+        action: RecoveryAction | str = RecoveryAction.READ_ONLY_INSPECT,
+        *,
+        progress_sink: ProgressSink | None = None,
+    ) -> AgentOutcome:
+        selected = RecoveryAction(action)
+        if selected == RecoveryAction.CANCEL:
+            return self.cancel(session_id, progress_sink=progress_sink)
+        session = self.sessions.load(session_id)
+        if session.task_state not in {TaskState.PAUSED, TaskState.RECOVERY_REQUIRED}:
+            raise ValueError(f"Task state {session.task_state.value} does not require recovery.")
+        if self.stop_control is not None:
+            self.stop_control.clear_stop(session_id)
+        if selected == RecoveryAction.REPLAN:
+            command = AgentCommand(
+                task_id=session.id,
+                type=AgentCommandType.RESUME_TASK,
+                expected_version=session.version,
+            )
+            self.state_machine.transition(
+                session,
+                TaskState.REPLANNING,
+                reason="The user chose to discard the interrupted plan and investigate again.",
+                actor=command.actor,
+                command_id=command.id,
+                expected_version=command.expected_version,
+            )
+            self.sessions.save(session)
+        label, instruction = RECOVERY_CHOICES["development", selected]
+        emit_progress(
+            progress_sink,
+            ProgressEvent.for_phase(
+                ProgressWorkflow.DEVELOPMENT,
+                ProgressPhase.RECOVERING,
+                task_id=session_id,
+            ),
+        )
+        # 使用恢复入口读取的版本，不能重新 load 后把重复点击变成新一轮对话。
+        session.pending_approval = None
+        command = AgentCommand(
+            task_id=session.id, type=AgentCommandType.RESUME_TASK,
+            expected_version=session.version,
+            payload={"recovery_instruction": instruction},
+        )
+        return self._run_command(session, label, AgentMode.INSPECT, command, progress_sink)
+
+    @exclusive_task
+    def pause(self, session_id: str) -> AgentOutcome:
+        session = self.sessions.load(session_id)
+        if self.state_machine.is_terminal(session.task_state):
+            raise ValueError("A terminal task cannot be paused.")
+        if any(run.status == RunStatus.STARTED for run in session.runs):
+            raise ValueError("An active Runtime run must finish or be interrupted before pause.")
+        command = AgentCommand(
+            task_id=session.id,
+            type=AgentCommandType.PAUSE_TASK,
+            expected_version=session.version,
+        )
+        self.state_machine.transition(
+            session,
+            TaskState.PAUSED,
+            reason="The user paused the task at a durable boundary.",
+            actor=command.actor,
+            command_id=command.id,
+            expected_version=command.expected_version,
+        )
+        session.updated_at = utc_now()
+        complete_command(session, command)
+        self.sessions.save(session)
+        return self._to_outcome(session)
+
+    @exclusive_task
+    def cancel(
+        self,
+        session_id: str,
+        *,
+        progress_sink: ProgressSink | None = None,
+    ) -> AgentOutcome:
+        session = self.sessions.load(session_id)
+        if self.state_machine.is_terminal(session.task_state):
+            raise ValueError("The task is already complete or cancelled.")
+        if any(run.status == RunStatus.STARTED for run in session.runs):
+            raise ValueError("An active Runtime run must finish or be interrupted before cancel.")
+        command = AgentCommand(
+            task_id=session.id,
+            type=AgentCommandType.CANCEL_TASK,
+            expected_version=session.version,
+        )
+        decision = AgentDecision(
+            status=AgentStatus.FAILED,
+            message="The task was cancelled by the user.",
+            reason="The user explicitly chose not to continue this task.",
+        )
+        session.status = decision.status
+        session.last_decision = decision
+        session.pending_approval = None
+        session.messages.append(ChatMessage(role=MessageRole.ASSISTANT, content=decision.message))
+        self.decision_recorder.record(
+            session,
+            decision,
+            model=self.model,
+            runtime_session_id=session.runtime_session_id,
+            command_id=command.id,
+            actor="user",
+        )
+        self.state_machine.transition(
+            session,
+            TaskState.CANCELLED,
+            reason=decision.reason,
+            actor=command.actor,
+            command_id=command.id,
+            expected_version=command.expected_version,
+        )
+        session.updated_at = utc_now()
+        complete_command(session, command)
+        self.sessions.save(session)
+        emit_progress(
+            progress_sink,
+            ProgressEvent.for_phase(
+                ProgressWorkflow.DEVELOPMENT,
+                ProgressPhase.FAILED,
+                task_id=session.id,
+                active=False,
+            ),
+        )
+        return self._to_outcome(session)
+
+    def get_session(self, session_id: str) -> AgentSession:
+        return self.sessions.load(session_id)
+
+    def list_sessions(self) -> list[AgentSession]:
+        return self.sessions.list()
+
+    def outcome(self, session_id: str) -> AgentOutcome:
+        return self._to_outcome(self.sessions.load(session_id))
+
+    def explain_change(self, session_id: str, path: str) -> ChangeExplanation:
+        return self.decision_recorder.explain_change(self.sessions.load(session_id), path)
+
+    @scheduled_turn
+    def _run_command(
+        self,
+        session: AgentSession,
+        user_message: str,
+        mode: AgentMode,
+        command: AgentCommand,
+        progress_sink: ProgressSink | None = None,
+        attachments: list[MessageAttachment] | None = None,
+    ) -> AgentOutcome:
+        """执行一个具备幂等语义的用户命令，并持久化最终命令回执。"""
+
+        emit_progress(
+            progress_sink,
+            ProgressEvent.for_phase(
+                ProgressWorkflow.DEVELOPMENT,
+                ProgressPhase.PREPARING_CONTEXT,
+                task_id=session.id,
+            ),
+        )
+        try:
+            self._execute(session, user_message, mode, command, progress_sink, attachments)
+        except Exception:
+            emit_progress(
+                progress_sink,
+                ProgressEvent.for_phase(
+                    ProgressWorkflow.DEVELOPMENT,
+                    ProgressPhase.FAILED,
+                    task_id=session.id,
+                    active=False,
+                ),
+            )
+            raise
+        complete_command(session, command)
+        self.sessions.save(session)
+        self._emit_outcome_progress(session, progress_sink)
+        return self._to_outcome(session)
+
+    def _retrieve_knowledge(
+        self,
+        session: AgentSession,
+        query: str,
+        mode: AgentMode,
+        command_id: str,
+        progress_sink: ProgressSink | None = None,
+    ) -> str:
+        if mode != AgentMode.INSPECT or self.knowledge_retriever is None:
+            return ""
+        return retrieve_knowledge_context(
+            self.knowledge_retriever,
+            session,
+            query,
+            domain=KnowledgeDomain.DEVELOPMENT,
+            workflow=ProgressWorkflow.DEVELOPMENT,
+            command_id=command_id,
+            progress_sink=progress_sink,
+        )
+
+    def _execute(
+        self,
+        session: AgentSession,
+        user_message: str,
+        mode: AgentMode,
+        command: AgentCommand,
+        progress_sink: ProgressSink | None = None,
+        attachments: list[MessageAttachment] | None = None,
+    ) -> AgentOutcome:
+        """推进一次开发对话，直到得到可持久化、可向用户展示的结果。"""
+
+        if mode == AgentMode.INSPECT:
+            # 普通回复、拒绝和恢复都撤销执行授权；历史快照仍在Artifact和事件中。
+            session.pending_approval_snapshot = None
+            session.approved_execution = None
+
+        # 第 1 步：先进入本轮已授权的模式，再允许 Runtime 或宿主执行任何操作。
+        self._enter_mode_state(session, mode, command)
+        if not any(event.command_id == command.id and event.data.get("scheduled")
+                   for event in session.events[-4:]):
+            session.messages.append(ChatMessage(
+                role=MessageRole.USER, content=user_message, attachments=attachments or [],
+            ))
+            session.events.append(
+                AgentEvent(
+                    type=EventType.TURN_STARTED,
+                    message=f"Started {mode.value} turn.",
+                    data={"mode": mode.value, "owner_id": self.runtime_lifecycle.owner_id,
+                          "owner_pid": os.getpid()},
+                )
+            )
+        session.updated_at = utc_now()
+        self.sessions.save(session)
+
+        # 第 2 步：实施轮次必须先保存修改前证据，之后才允许启动写操作。
+        if mode == AgentMode.IMPLEMENT and self.artifact_recorder is not None:
+            try:
+                self.artifact_recorder.record_baseline(session, command.id)
+                self.sessions.save(session)
+            except Exception as exc:
+                return self._fail(
+                    session,
+                    "The host could not capture a pre-implementation baseline, so the "
+                    f"authorized write turn was not started: {exc}",
+                    command.id,
+                )
+
+        # 第 3 步：在主循环外准备有界的项目知识、能力文档和 RAG 上下文。
+        capability_dir = self.capabilities.prepare(session.workspace, session.project)
+        # 能力目录位于目标工作区之外，只在没有写入/命令工具的只读轮次中挂载；
+        # 后续恢复轮次仍可使用之前已经读取到的上下文。
+        readable_capability_dir = str(capability_dir) if mode == AgentMode.INSPECT else None
+        attachments = attachments or []
+        if command.type == AgentCommandType.RESUME_TASK:
+            user_message = command.payload["recovery_instruction"] + recovery_context(session)
+        answered_entry = None
+        ambiguous_questions = []
+        runtime_message = user_message
+        if command.type == AgentCommandType.SUBMIT_USER_INPUT:
+            runtime_message, answered_entry, ambiguous_questions = clarification_reply(
+                session, user_message, has_attachments=bool(attachments),
+            )
+        try:
+            pending_message = message_with_attachments(runtime_message, attachments)
+        except IncidentAttachmentError as exc:
+            return self._fail(session, str(exc), command.id)
+        attachment_dirs = tuple(dict.fromkeys(str(Path(item.path).parent) for item in attachments))
+        image_paths = tuple(item.path for item in attachments if item.kind == "image")
+        knowledge_context = self._retrieve_knowledge(
+            session,
+            user_message,
+            mode,
+            command.id,
+            progress_sink,
+        )
+        implementation_audit = ImplementationAudit(self.sessions, self.artifact_recorder)
+        queries = DevelopmentQueries(
+            database_access=self.database_access, sessions=self.sessions,
+            state_machine=self.state_machine, stop_requested=self._stop_requested,
+            max_query_rounds=self.max_query_rounds,
+        )
+        hermes_skill_rounds = 0
+        consecutive_search_repair_rounds = 0
+        entry_repair_used = False
+        approval_repair_used = False
+        budget_closure_requested = False
+
+        # 第 4 步：每次循环只对应一次可审计的 Runtime 调用。宿主服务可以返回证据并触发
+        # 下一次模型调用，但每次调用边界都会单独记录，不会被隐藏。
+        while True:
+            if not self._remediation_source_current(session):
+                return self._pause_at_boundary(session, command)
+            if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY} and session.approved_execution:
+                differences = approval_file_changes(session, session.approved_execution)
+                if differences:
+                    session.approved_execution = None
+                    return self._pause_at_boundary(session, command, message=(
+                        "执行前文件依据发生变化，尚未启动本轮操作。\n"
+                        + "\n".join(f"- {item}" for item in differences)
+                        + "\n请点击继续任务，先只读核对并重新审阅方案。"
+                    ))
+            existing_runtime_session_id = session.runtime_session_id
+            if existing_runtime_session_id is None:
+                # 启动前先保存预分配的 Claude 会话 ID，避免超时后把可能产生副作用的首轮
+                # 错误地当成新会话再次执行。
+                session.runtime_session_id = session.id
+                self.sessions.save(session)
+            run = self.runtime_lifecycle.start(
+                session,
+                mode=mode.value,
+                command_id=command.id,
+            )
+            self.sessions.save(session)
+            emit_progress(
+                progress_sink,
+                ProgressEvent.for_phase(
+                    ProgressWorkflow.DEVELOPMENT,
+                    {
+                        AgentMode.INSPECT: ProgressPhase.ANALYZING_REQUEST,
+                        AgentMode.IMPLEMENT: ProgressPhase.MODIFYING_CODE,
+                        AgentMode.VERIFY: ProgressPhase.VERIFYING_CHANGE,
+                    }[mode],
+                    task_id=session.id,
+                ),
+            )
+            try:
+                if self._stop_requested(session.id):
+                    raise RuntimeInterruptedError("用户已请求停止，尚未启动下一次执行。")
+                database_context = (
+                    self.database_access.context(session) if mode == AgentMode.INSPECT
+                    else "Database queries are only available during inspection."
+                )
+                handler = self.handlers.for_state(session.task_state)
+                handler_result = handler.execute(
+                    HandlerContext(
+                        session_id=session.id,
+                        runtime_session_id=existing_runtime_session_id,
+                        workspace=session.workspace,
+                        user_message=pending_message,
+                        history=tuple(session.messages[:-1]),
+                        system_prompt=build_phase_prompt(
+                            session, mode, self.skills, readable_capability_dir, database_context,
+                            self.hermes.catalog_prompt(), knowledge_context,
+                        ),
+                        capability_dir=readable_capability_dir,
+                        additional_dirs=attachment_dirs, attachment_paths=image_paths,
+                        run_id=run.id,
+                        runtime_event_sink=lambda activity, active_run=run: (
+                            self.runtime_lifecycle.record_activity(
+                                session,
+                                active_run,
+                                activity,
+                                command_id=command.id,
+                                mode=mode.value,
+                                attachment_paths=image_paths,
+                                progress_sink=progress_sink,
+                            )
+                        ),
+                    )
+                )
+                result = handler_result.runtime
+            except Exception as exc:
+                # 第 5 步：先把本次 Run 记为终态，再根据失败类型选择有界搜索纠正、
+                # 写入/验证恢复，或者普通只读调查失败。
+                budget_exhausted = (
+                    isinstance(exc, RuntimePolicyBlockedError)
+                    and exc.policy == "source_search_budget"
+                )
+                run_status = (
+                    RunStatus.INTERRUPTED
+                    if isinstance(exc, RuntimeInterruptedError) or budget_exhausted
+                    else RunStatus.FAILED
+                )
+                self.runtime_lifecycle.finish(
+                    session,
+                    run,
+                    status=run_status,
+                    reason=str(exc),
+                    command_id=command.id,
+                )
+                self.sessions.save(session)
+                if budget_exhausted and mode == AgentMode.INSPECT:
+                    # 不自动开新轮绕过总预算；继续入口会核对已保存的证据及文件指纹。
+                    return self._pause_at_boundary(session, command, message=str(exc))
+                if (
+                    isinstance(exc, RuntimePolicyBlockedError)
+                    and mode == AgentMode.INSPECT
+                    and exc.retryable
+                    and consecutive_search_repair_rounds < MAX_SEARCH_REPAIR_ROUNDS
+                ):
+                    consecutive_search_repair_rounds += 1
+                    session.events.append(
+                        AgentEvent(
+                            type=EventType.POLICY_REPAIR_REQUESTED,
+                            message=(
+                                "Requested one bounded correction after a blocked source search."
+                            ),
+                            actor="host",
+                            command_id=command.id,
+                            correlation_id=run.id,
+                            data={
+                                "policy": exc.policy,
+                                "operation": exc.operation,
+                                "reason": exc.reason,
+                                "repair_round": consecutive_search_repair_rounds,
+                                "workflow": "development",
+                            },
+                        )
+                    )
+                    session.messages.append(
+                        ChatMessage(
+                            role=MessageRole.SYSTEM,
+                            content=(
+                                "ACE blocked one out-of-policy source search and accepted no "
+                                "results; it is asking the Agent to retry with a narrower "
+                                "read-only search."
+                            ),
+                        )
+                    )
+                    pending_message = search_policy_repair_prompt(
+                        exc.operation,
+                        exc.reason,
+                    )
+                    session.updated_at = utc_now()
+                    self.sessions.save(session)
+                    continue
+                if isinstance(exc, RuntimePolicyBlockedError) and mode == AgentMode.INSPECT:
+                    return self._pause_at_boundary(
+                        session, command,
+                        message=search_policy_pause_message(exc.operation, exc.reason),
+                    )
+                if mode == AgentMode.IMPLEMENT:
+                    implementation_audit.record_check(session, command.id, interrupted=True)
+                    implementation_audit.capture_after_failure(session, command.id)
+                if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY}:
+                    return self._require_recovery(
+                        session,
+                        str(exc),
+                        run,
+                        command.id,
+                    )
+                if isinstance(exc, RuntimeInterruptedError):
+                    return self._pause_at_boundary(session, command)
+                return self._fail(session, str(exc), command.id)
+
+            # 一个通过校验的 Runtime 决策表示上一次纠错链已经结束；后续独立调查轮次
+            # 可以重新获得一次有界纠正机会。
+            consecutive_search_repair_rounds = 0
+
+            self.runtime_lifecycle.finish(
+                session,
+                run,
+                status=RunStatus.COMPLETED,
+                reason=None,
+                command_id=command.id,
+                runtime_session_id=result.runtime_session_id,
+                call_summary=result.decision.call_summary, model_message=result.decision.message,
+            )
+            self.sessions.save(session)
+
+            if mode == AgentMode.IMPLEMENT:
+                implementation_audit.record_check(
+                    session, command.id, reported_paths=result.decision.changed_files,
+                )
+                report = session.implementation_report
+                if report and (report.out_of_scope_paths or report.unverified_paths):
+                    implementation_audit.capture_after_failure(session, command.id)
+                    return self._require_recovery(
+                        session, "实施结果包含范围外操作或尚未核实的文件。", run, command.id,
+                    )
+
+            if mode == AgentMode.IMPLEMENT and self.artifact_recorder is not None:
+                try:
+                    implementation_audit.capture_changes(session, command.id)
+                except Exception as exc:
+                    return self._require_recovery(
+                        session,
+                        "The implementation Runtime returned, but the host could not capture "
+                        f"the resulting workspace evidence: {exc}",
+                        run,
+                        command.id,
+                    )
+            result.decision = normalize_decision(
+                session, result.decision, mode, command_id=command.id, run_id=run.id,
+            )
+            try:
+                validate_decision(result.decision, mode)
+                if session.source_incident_key and result.decision.approval:
+                    validate_remediation_proposal(result.decision.approval)
+            except Exception as exc:
+                if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY}:
+                    return self._require_recovery(
+                        session,
+                        str(exc),
+                        run,
+                        command.id,
+                    )
+                return self._fail(session, str(exc), command.id)
+
+            # 第 6 步：只接受通过契约校验的结构化决策，并持久化其理由和证据。
+            if not self._remediation_source_current(session):
+                return self._pause_at_boundary(session, command)
+            decision = result.decision
+            if decision.assessment and decision.assessment.analysis is not None:
+                session.task_analysis = decision.assessment.analysis.model_copy(deep=True)
+            if budget_closure_requested:
+                decision = close_query_budget(decision)
+            if ambiguous_questions and decision.status == AgentStatus.APPROVAL_REQUIRED:
+                decision = AgentDecision(
+                    status=AgentStatus.NEEDS_INPUT,
+                    message="上一条有多个待确认问题，请分别说明，或明确回复全部同意。",
+                    assessment=WorkflowAssessment(
+                        phase=ProgressPhase.WAITING_INPUT, reason="简短肯定答复未区分多个问题。",
+                        user_questions=ambiguous_questions,
+                    ),
+                )
+            if answered_entry is not None:
+                entry_issue = bind_answered_entry(decision, answered_entry)
+                if entry_issue:
+                    return self._pause_at_boundary(session, command, message=entry_issue)
+            claimed_entry = decision.entry is not None and decision.entry.state == "confirmed"
+            if decision.entry is not None:
+                decision.entry = accept_entry(session, decision.entry)
+            if (mode == AgentMode.INSPECT and session.investigation_entry is not None
+                    and session.investigation_entry.state != "confirmed"
+                    and decision.status == AgentStatus.APPROVAL_REQUIRED):
+                checked = session.investigation_entry
+                if claimed_entry and checked.kind != "unknown" and not checked.conflicts:
+                    # 内部证据缺口由模型补查一次；不丢给用户，也不能自动放行审批。
+                    session.runtime_session_id = result.runtime_session_id
+                    session.last_usage = merge_usage(session.last_usage, result.usage)
+                    if entry_repair_used:
+                        return self._pause_at_boundary(session, command, message=(
+                            "当前阻塞：ACE 尚未完成入口证据核验，修改方案暂未进入审批。\n"
+                            + "\n".join(entry_verification_gaps(checked))
+                            + "\n无需重复说明需求。可点击继续任务，让 ACE 核对这些记录。"
+                        ))
+                    entry_repair_used = True
+                    pending_message = entry_repair_prompt(checked)
+                    session.events.append(AgentEvent(
+                        type=EventType.POLICY_REPAIR_REQUESTED,
+                        message="正在补齐入口证据关联，尚未执行修改。",
+                        command_id=command.id, correlation_id=run.id,
+                        data={"policy": "investigation_entry", "repair_round": 1,
+                              "missing": entry_verification_gaps(checked)},
+                    ))
+                    emit_progress(progress_sink, ProgressEvent.for_phase(
+                        ProgressWorkflow.DEVELOPMENT, ProgressPhase.VERIFYING_PAGE,
+                        task_id=session.id,
+                        detail="正在核对已有读取记录和缺失证据，无需重复说明需求。",
+                    ))
+                    self.sessions.save(session)
+                    continue
+                decision = AgentDecision(
+                    status=AgentStatus.NEEDS_INPUT, entry=session.investigation_entry,
+                    message=entry_confirmation_message(checked),
+                )
+            assess_decision(session, decision, mode, self.database_access, progress_sink)
+            session.runtime_session_id = result.runtime_session_id
+            session.last_usage = merge_usage(session.last_usage, result.usage)
+            session.events.append(
+                AgentEvent(
+                    type=EventType.RUNTIME_FINISHED,
+                    message="Claude Code returned a validated decision.",
+                    data={"status": decision.status.value},
+                )
+            )
+            # 先核对候选方案，只有可执行的范围才进入公开审批与方案归档。
+            approval_snapshot = (
+                snapshot_approval(session, decision.approval) if decision.approval else None
+            )
+            if approval_snapshot is not None and approval_snapshot.issues:
+                can_retry = mode == AgentMode.INSPECT and not approval_repair_used
+                pending_message = record_approval_gaps(
+                    session, approval_snapshot, can_retry=can_retry, command_id=command.id,
+                    run_id=run.id,
+                )
+                if not can_retry:
+                    return self._pause_at_boundary(session, command, message=pending_message)
+                approval_repair_used = True
+                self.sessions.save(session)
+                emit_progress(progress_sink, ProgressEvent.for_phase(
+                    ProgressWorkflow.DEVELOPMENT, ProgressPhase.PLANNING_CHANGE,
+                    task_id=session.id, detail="正在补齐方案执行依据，核对通过后提交审批。",
+                ))
+                continue
+            decision_record = self.decision_recorder.record(
+                session,
+                decision,
+                model=self.model,
+                runtime_session_id=result.runtime_session_id,
+                command_id=command.id,
+            )
+            # 第 7 步：Hermes 和 SQL 都是宿主控制的证据分支。结果必须返回主模型继续判断，
+            # 两者都不能绕过主模型静默完成任务。
+            if self._stop_requested(session.id):
+                session.messages.append(ChatMessage(
+                    role=MessageRole.ASSISTANT, content=decision.message,
+                ))
+                return self._pause_at_boundary(session, command)
+            if decision.status == AgentStatus.HERMES_SKILL_REQUIRED:
+                if hermes_skill_rounds >= self.max_hermes_skill_rounds:
+                    return self._fail(
+                        session,
+                        "The model repeatedly requested Hermes after the bounded consultation "
+                        "budget was exhausted.",
+                        command.id,
+                    )
+                request = decision.hermes_skill
+                if request is None:
+                    return self._fail(
+                        session,
+                        "The model requested Hermes without a structured skill request.",
+                        command.id,
+                    )
+                hermes_skill_rounds += 1
+                pending_message = self.hermes.consult_for_turn(
+                    session, request, command_id=command.id,
+                    workflow=self.runtime_lifecycle.workflow, progress_sink=progress_sink,
+                )
+                session.last_decision = None
+                session.status = None
+                session.pending_approval = None
+                session.updated_at = utc_now()
+                self.sessions.save(session)
+                continue
+
+            session.last_decision = decision
+            session.status = decision.status
+            session.pending_approval = decision.approval
+            session.pending_approval_snapshot = approval_snapshot
+            session.messages.append(
+                ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content=(
+                        "Agent formed a bounded read-only query plan. The host is executing it "
+                        "automatically; the user does not need to run SQL."
+                        if decision.status == AgentStatus.QUERY_REQUIRED
+                        else decision.message
+                    ),
+                )
+            )
+            if self.artifact_recorder is not None:
+                try:
+                    self.artifact_recorder.record_decision_artifacts(
+                        session,
+                        decision,
+                        decision_record,
+                        mode,
+                        command.id,
+                    )
+                except Exception as exc:
+                    if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY}:
+                        return self._require_recovery(
+                            session,
+                            f"The host could not archive the model decision safely: {exc}",
+                            run,
+                            command.id,
+                        )
+                    return self._fail(
+                        session,
+                        f"The host could not archive the model decision safely: {exc}",
+                        command.id,
+                    )
+            self._transition_for_decision(session, decision, mode, command.id)
+            session.updated_at = utc_now()
+
+            if decision.status == AgentStatus.QUERY_REQUIRED:
+                try:
+                    pending_message, budget_closure_requested = queries.run(
+                        session, decision, command, progress_sink,
+                    )
+                except RuntimeInterruptedError:
+                    return self._pause_at_boundary(session, command)
+                except QueryStageError as exc:
+                    return self._fail(session, str(exc), command.id)
+                continue
+
+            # 第 8 步：形成用户可见决策后结束本条命令；若任务完成，则尽力保存可复用能力
+            # 和最终报告，保存失败会留痕但不会伪造任务结果。
+            self._append_status_event(session, decision)
+            if decision.status == AgentStatus.COMPLETED:
+                emit_progress(
+                    progress_sink,
+                    ProgressEvent.for_phase(
+                        ProgressWorkflow.DEVELOPMENT,
+                        ProgressPhase.SAVING_CAPABILITY,
+                        task_id=session.id,
+                    ),
+                )
+                self._record_capability(session, decision)
+                if self.artifact_recorder is not None:
+                    try:
+                        self.artifact_recorder.record_final_report(
+                            session,
+                            decision,
+                            decision_record,
+                            command.id,
+                        )
+                    except Exception as exc:
+                        session.events.append(
+                            AgentEvent(
+                                type=EventType.ARTIFACT_FAILED,
+                                message=(f"Task completed, but final report storage failed: {exc}"),
+                                actor="host",
+                                command_id=command.id,
+                                data={"artifact_type": "final_report"},
+                            )
+                        )
+            session.updated_at = utc_now()
+            self.sessions.save(session)
+            return self._to_outcome(session)
+
+    def _record_capability(self, session: AgentSession, decision: AgentDecision) -> None:
+        try:
+            receipt = self.capabilities.record(session, decision, self.model)
+            session.capability_document = receipt.document_path
+            session.events.append(
+                AgentEvent(
+                    type=EventType.CAPABILITY_SAVED,
+                    message="Saved reusable development capability knowledge.",
+                    data={
+                        "path": receipt.document_path,
+                        "created": receipt.created,
+                        "cycle_number": session.cycle_number,
+                    },
+                )
+            )
+        except Exception as exc:
+            # 能力沉淀属于次要产物：保存失败不能把已经成功的软件任务改判为失败。
+            session.events.append(
+                AgentEvent(
+                    type=EventType.CAPABILITY_FAILED,
+                    message=f"Task completed, but capability storage failed: {exc}",
+                )
+            )
+
+    def _fail(
+        self,
+        session: AgentSession,
+        message: str,
+        command_id: str | None = None,
+    ) -> AgentOutcome:
+        decision = AgentDecision(status=AgentStatus.FAILED, message=message or "Unknown error")
+        session.last_decision = decision
+        session.status = decision.status
+        session.pending_approval = None
+        session.messages.append(ChatMessage(role=MessageRole.ASSISTANT, content=decision.message))
+        self.decision_recorder.record(
+            session,
+            decision,
+            model=self.model,
+            runtime_session_id=session.runtime_session_id,
+            command_id=command_id,
+            actor="host",
+        )
+        session.events.append(AgentEvent(type=EventType.TASK_FAILED, message=decision.message))
+        self.state_machine.transition(
+            session,
+            TaskState.FAILED,
+            reason=message or "The task failed with an unknown error.",
+            command_id=command_id,
+            expected_version=session.version,
+        )
+        session.updated_at = utc_now()
+        self.sessions.save(session)
+        return self._to_outcome(session)
+
+    def _require_recovery(
+        self,
+        session: AgentSession,
+        message: str,
+        run: RuntimeRunRecord,
+        command_id: str,
+    ) -> AgentOutcome:
+        detail = " ".join((message or "未知运行异常").split())[:800]
+        decision = AgentDecision(
+            status=AgentStatus.FAILED,
+            message=(
+                f"执行需要核对：{detail}\n\n"
+                "已保存当前记录和已有修改。点击继续任务后先只读检查，不自动重放写入或回滚。"
+                + ("\n\n" + report_text(session.implementation_report)
+                   if run.mode == "implement" and session.implementation_report else "")
+            ),
+            reason=detail,
+        )
+        session.last_decision = decision
+        session.status = decision.status
+        session.pending_approval = None
+        session.messages.append(ChatMessage(role=MessageRole.ASSISTANT, content=decision.message))
+        self.decision_recorder.record(
+            session,
+            decision,
+            model=self.model,
+            runtime_session_id=run.runtime_session_id or session.runtime_session_id,
+            command_id=command_id,
+            actor="host",
+        )
+        if self.artifact_recorder is not None:
+            try:
+                self.artifact_recorder.record_recovery_report(session, run, command_id)
+            except Exception as exc:
+                session.events.append(
+                    AgentEvent(
+                        type=EventType.ARTIFACT_FAILED,
+                        message=f"Recovery report storage failed: {exc}",
+                        actor="host",
+                        command_id=command_id,
+                        data={"artifact_type": "recovery_report"},
+                    )
+                )
+        self.state_machine.transition(
+            session,
+            TaskState.RECOVERY_REQUIRED,
+            reason=decision.message,
+            actor="host",
+            command_id=command_id,
+            expected_version=session.version,
+        )
+        session.events.append(
+            AgentEvent(
+                type=EventType.RECOVERY_REQUIRED,
+                message=decision.message,
+                actor="host",
+                command_id=command_id,
+                correlation_id=run.id,
+                data={"run_id": run.id, "mode": run.mode},
+            )
+        )
+        session.updated_at = utc_now()
+        self.sessions.save(session)
+        return self._to_outcome(session)
+
+    def _enter_mode_state(
+        self,
+        session: AgentSession,
+        mode: AgentMode,
+        command: AgentCommand,
+    ) -> None:
+        target = {
+            AgentMode.INSPECT: TaskState.INSPECTING,
+            AgentMode.IMPLEMENT: TaskState.IMPLEMENTING,
+            AgentMode.VERIFY: TaskState.VERIFYING,
+        }[mode]
+        self.state_machine.transition(
+            session,
+            target,
+            reason=f"Started an authorized {mode.value} runtime turn.",
+            actor=command.actor,
+            command_id=command.id,
+            expected_version=command.expected_version,
+        )
+
+    def _transition_for_decision(
+        self,
+        session: AgentSession,
+        decision: AgentDecision,
+        mode: AgentMode,
+        command_id: str,
+    ) -> None:
+        if decision.status == AgentStatus.NEEDS_INPUT:
+            target = TaskState.WAITING_INPUT
+            reason = "The model needs one additional user input before continuing."
+        elif decision.status == AgentStatus.QUERY_REQUIRED:
+            target = TaskState.QUERYING_DATA
+            reason = "The model requested a bounded read-only database query plan."
+        elif decision.status == AgentStatus.APPROVAL_REQUIRED:
+            if decision.approval is None:
+                raise PolicyViolation("The approval decision has no approval payload.")
+            if decision.approval.scope == ApprovalScope.MODIFY:
+                target = TaskState.WAITING_MODIFY_APPROVAL
+                reason = "The proposed repository changes require user approval."
+            else:
+                target = TaskState.WAITING_VERIFY_APPROVAL
+                reason = "The proposed validation commands require user approval."
+        elif decision.status == AgentStatus.COMPLETED:
+            target = TaskState.COMPLETED
+            reason = "The model returned a validated completed decision."
+        elif mode == AgentMode.VERIFY and session.replan_rounds < self.max_replan_rounds:
+            session.replan_rounds += 1
+            target = TaskState.REPLANNING
+            reason = (
+                "Verification failed. The task must investigate and produce a newly approved "
+                f"plan (replan round {session.replan_rounds}/{self.max_replan_rounds})."
+            )
+        else:
+            target = TaskState.FAILED
+            reason = (
+                "Verification exceeded the bounded replan limit. " + decision.message
+                if mode == AgentMode.VERIFY
+                else decision.message or "The model returned a failed decision."
+            )
+        self.state_machine.transition(
+            session,
+            target,
+            reason=reason,
+            actor=(
+                "model"
+                if decision.status in {AgentStatus.COMPLETED, AgentStatus.FAILED}
+                else "host"
+            ),
+            command_id=command_id,
+            expected_version=session.version,
+        )
+
+    @staticmethod
+    def _append_status_event(session: AgentSession, decision: AgentDecision) -> None:
+        if decision.status == AgentStatus.FAILED and session.task_state == TaskState.REPLANNING:
+            event_type = EventType.VERIFICATION_FAILED
+        else:
+            event_type = {
+                AgentStatus.NEEDS_INPUT: EventType.INPUT_REQUIRED,
+                AgentStatus.APPROVAL_REQUIRED: EventType.APPROVAL_REQUIRED,
+                AgentStatus.COMPLETED: EventType.TASK_COMPLETED,
+                AgentStatus.FAILED: EventType.TASK_FAILED,
+            }[decision.status]
+        session.events.append(
+            AgentEvent(
+                type=event_type,
+                message=decision.message,
+                data={
+                    "status": decision.status,
+                    "cycle_number": session.cycle_number,
+                },
+            )
+        )
+
+    @staticmethod
+    def _emit_outcome_progress(
+        session: AgentSession,
+        progress_sink: ProgressSink | None,
+    ) -> None:
+        phase = {
+            AgentStatus.NEEDS_INPUT: ProgressPhase.WAITING_INPUT,
+            AgentStatus.APPROVAL_REQUIRED: ProgressPhase.WAITING_APPROVAL,
+            AgentStatus.COMPLETED: ProgressPhase.COMPLETED,
+            AgentStatus.FAILED: ProgressPhase.FAILED,
+        }.get(session.status, ProgressPhase.FAILED)
+        assessment = session.last_decision.assessment if session.last_decision else None
+        event = ProgressEvent.for_phase(
+            ProgressWorkflow.DEVELOPMENT,
+            phase,
+            task_id=session.id,
+            active=False,
+            assessment_summary=assessment_progress_text(assessment),
+        )
+        if phase == ProgressPhase.COMPLETED and assessment:
+            event.label = RESULT_LABELS[assessment.result]
+        emit_progress(progress_sink, event)
+
+    @staticmethod
+    def _to_outcome(session: AgentSession) -> AgentOutcome:
+        decision = session.last_decision
+        if decision is None or session.status is None:
+            raise ValueError(f"Session {session.id} has not produced an outcome yet.")
+        return AgentOutcome(
+            version=session.version,
+            entry=session.investigation_entry,
+            session_id=session.id,
+            workspace=session.workspace,
+            status=session.status,
+            assessment=decision.assessment,
+            task_state=session.task_state,
+            cycle_number=session.cycle_number,
+            message=decision.message,
+            evidence=decision.evidence,
+            next_actions=decision.next_actions,
+            approval=session.pending_approval,
+            changed_files=decision.changed_files,
+            test_summary=decision.test_summary,
+            capability_document=session.capability_document,
+            query_observations=session.query_observations[session.cycle_query_observation_start :],
+            hermes_skill_observations=session.hermes_skill_observations[
+                session.cycle_hermes_observation_start :
+            ],
+            usage=session.last_usage,
+            events=session.events,
+        )

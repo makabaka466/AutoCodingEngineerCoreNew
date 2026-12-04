@@ -160,22 +160,25 @@ class Worker:
     def reconcile_finished_commands(self) -> None:
         """领域命令回执已提交时，仅补齐队列确认，不重新执行代码或模型。"""
         for job in self.service.queue.running():
-            if job["operation"] not in {"message", "approve", "reject", "remediate"}:
+            if job["operation"] not in {
+                "message", "approve", "reject", "remediate", "finish_trace", "resume",
+            }:
                 continue
             try:
                 task = self.service.queue.task(job["task_id"], job["owner"])
                 session = self.service.session(task)
                 if job["operation"] == "remediate":
+                    _, intent = self.service.queue.original_operation(task["id"])
+                    source_key = f"{intent['source_incident_id']}:{intent['source_cycle']}"
                     if session is None:
-                        _, intent = self.service.queue.original_operation(task["id"])
-                        source_key = (
-                            f"{intent['source_incident_id']}:{intent['source_cycle']}"
-                        )
                         session = next(
                             (item for item in self.service.sessions["development"].list()
                              if item.source_incident_key == source_key), None,
                         )
-                    if session is not None:
+                    if (session is not None and session.source_incident_key == source_key
+                            and session.workspace == task["workspace"]
+                            and (intent.get("solution_number") is None
+                                 or intent["solution_number"] == session.source_solution_number)):
                         self.service.queue.bind_domain(task["id"], session.id)
                         if session.last_decision is not None:
                             self.service.queue.finish(job["id"], "succeeded")
@@ -239,8 +242,16 @@ class Worker:
             )
             return
         domain_id = self.service.queue.domain_id(task["id"])
+        if job["operation"] == "finish_trace":
+            application.finish_trace(
+                domain_id, command_id=job["id"], expected_cycle=payload["cycle_number"],
+                expected_version=payload["expected_version"], progress_sink=sink,
+            )
+            return
         if job["operation"] in {"approve", "reject"}:
-            self.service.verify_approval(task, session, payload)
+            self.service.verify_approval(
+                task, session, payload, grant=job["operation"] == "approve"
+            )
             if job["operation"] == "approve":
                 application.approve(
                     domain_id, command_id=job["id"],
@@ -260,7 +271,13 @@ class Worker:
                 else:
                     self._start(application, task, original, sink)
             elif session.task_state in {TaskState.PAUSED, TaskState.RECOVERY_REQUIRED}:
-                application.resume(domain_id, progress_sink=sink)
+                if task["workflow"] == "incident":
+                    application.resume(
+                        domain_id, message=payload.get("message", ""), command_id=job["id"],
+                        expected_version=payload["expected_version"], progress_sink=sink,
+                    )
+                else:
+                    application.resume(domain_id, progress_sink=sink)
             else:
                 # 会话落盘与队列完成之间也可能崩溃；重新只读核验，不重放旧输入。
                 application.send(
@@ -302,6 +319,7 @@ class Worker:
             raise ApiError(409, "诊断轮次、版本或工作区已变化，请重新查询")
         outcome = application.start_incident_remediation(
             incident, session_id=task["id"], progress_sink=sink,
+            solution_number=payload.get("solution_number"),
         )
         self.service.queue.bind_domain(task["id"], outcome.session_id)
 

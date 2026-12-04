@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock, sentinel
 
 import pytest
 
@@ -16,6 +17,8 @@ from autocoding_agent.core.runtime.models import (
     RuntimeEventKind,
 )
 from autocoding_agent.core.runtime_lifecycle import RuntimeLifecycle, merge_usage
+from autocoding_agent.model.incident.decision import IncidentDecision
+from autocoding_agent.services.model_runtime.invocation import invoke_model
 
 
 def test_runtime_lifecycle_records_activity_test_and_terminal_event(tmp_path: Path) -> None:
@@ -101,3 +104,25 @@ def test_both_domain_stores_share_one_consistent_sqlite_connection(tmp_path: Pat
             json_column="event_json",
             order_by=("sequence DESC",),
         )
+
+@pytest.mark.parametrize("schema", [None, IncidentDecision])
+def test_invocation_does_not_retry_a_failed_observed_turn(schema) -> None:
+    """已运行的调用失败后不能切换到同步接口再执行一次。"""
+    sync_name = "run" if schema is None else "run_structured"
+    stream_name = sync_name + "_observed"
+    runtime = Mock(spec_set=[sync_name, stream_name])
+    sink = Mock()
+    observed = getattr(runtime, stream_name)
+    observed.side_effect = RuntimeError("failed after execution started")
+    args = () if schema is None else (schema,)
+
+    with pytest.raises(RuntimeError, match="failed after execution started"):
+        invoke_model(runtime, sentinel.turn, *args, run_id="run-1", event_sink=sink)
+    observed.assert_called_once_with(sentinel.turn, *args, "run-1", sink)
+    getattr(runtime, sync_name).assert_not_called()
+
+    # 缺少可记账的 Run 时，仅使用原来的同步协议。
+    assert invoke_model(runtime, sentinel.turn, *args, event_sink=sink) is getattr(
+        runtime, sync_name,
+    ).return_value
+    getattr(runtime, sync_name).assert_called_once_with(sentinel.turn, *args)

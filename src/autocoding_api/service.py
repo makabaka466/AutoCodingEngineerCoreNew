@@ -4,15 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict, replace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from autocoding_agent.adapters.execution_scheduler import ExecutionScheduler
 from autocoding_agent.adapters.sqlite_incident_store import SQLiteIncidentStore
 from autocoding_agent.adapters.sqlite_task_store import SQLiteTaskStore
 from autocoding_agent.core.models import MessageRole
+from autocoding_agent.core.recovery.context import public_message_text
+from autocoding_agent.core.state_machine.machine import StaleTaskVersion
 from autocoding_agent.core.state_machine.models import TaskState
 from autocoding_agent.git_version import GitTarget, GitVersionError, GitVersionService
-from autocoding_agent.incident.engine import format_incident_summary
+from autocoding_agent.services.incident.report import (
+    format_incident_summary,
+    incident_query_evidence,
+)
+from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.workflow_controller import (
+    WorkflowActions,
+    validate_remediation,
+    workflow_actions,
+)
 from autocoding_api.config import ServerConfig
 from autocoding_api.store import ApiError, QueueStore
 
@@ -84,21 +96,35 @@ class ApiService:
         )
         return hashlib.sha256(payload.encode()).hexdigest()
 
-    def verify_approval(self, task: dict, session, payload: dict) -> None:
+    @staticmethod
+    def _task_actions(session, job_status: str, operation: str | None = None) -> WorkflowActions:
+        """在领域动作上叠加 API 的排队和中断状态，包括创建领域会话之前的中断。"""
+        if job_status == "recovery_required":
+            return WorkflowActions(
+                can_resume=True, can_finish_trace=workflow_actions(session).can_finish_trace,
+            )
+        actions = workflow_actions(session, task_running=job_status in {"queued", "running"})
+        if job_status == "queued" or (job_status == "running" and operation not in {
+            "start", "message", "resume",
+        }):
+            return replace(actions, can_finish_trace=False)
+        if job_status == "cancelled" and (not session or session.task_state != TaskState.CANCELLED):
+            return replace(actions, can_resume=True)
+        return actions
+
+    def verify_approval(self, task: dict, session, payload: dict, *, grant: bool = True) -> None:
         if task["workflow"] != "development" or session is None:
             raise ApiError(409, "只有开发任务能批准或拒绝修改方案")
         approval = session.pending_approval
-        if approval is None or session.task_state not in {
-            TaskState.WAITING_MODIFY_APPROVAL, TaskState.WAITING_VERIFY_APPROVAL
-        }:
+        actions = workflow_actions(session)
+        if not actions.can_reject:
             raise ApiError(409, "当前没有待处理的审批方案")
-        expected_state = (TaskState.WAITING_MODIFY_APPROVAL
-                          if approval.scope.value == "modify"
-                          else TaskState.WAITING_VERIFY_APPROVAL)
-        if session.task_state != expected_state or payload["scope"] != approval.scope.value:
+        if payload["scope"] != approval.scope.value:
             raise ApiError(409, "审批范围与当前任务状态不一致")
         if payload["approval_id"] != self.approval_id(session):
             raise ApiError(409, "审批方案已变化，请重新查询后确认")
+        if grant and not actions.can_approve:
+            raise ApiError(409, "当前方案需要重新核对，请补充要求或拒绝并调整方案")
 
     def remediate(self, owner: str, incident_id: str, key: str, payload: dict) -> dict:
         source = self.task(owner, incident_id)
@@ -114,13 +140,22 @@ class ApiService:
         ))
         intent = {"source_incident_id": incident_id, "source_cycle": payload["cycle_number"],
                   "expected_version": payload["expected_version"]}
+        # 未选编号时保留已发版的幂等指纹，兼容升级前提交的请求。
+        solution_number = payload.get("solution_number")
+        if solution_number is not None:
+            intent["solution_number"] = solution_number
         if old := self.queue.replay(owner, key, "remediate", remediation_id, intent):
             return old
         if (payload["expected_version"] != session.version
                 or payload["cycle_number"] != session.cycle_number):
             raise ApiError(409, "诊断版本已变化，请重新查询后提交")
-        if not session.can_remediate:
+        latest = self.queue.latest_job(incident_id)
+        if not self._task_actions(session, latest["status"]).can_remediate:
             raise ApiError(409, "请先完成有解决方向的异常诊断")
+        try:
+            validate_remediation(session, solution_number)
+        except ValueError as exc:
+            raise ApiError(409, str(exc)) from exc
         return self.queue.enqueue(
             owner=owner, key=key, operation="remediate", payload=intent,
             task_id=remediation_id,
@@ -129,8 +164,19 @@ class ApiService:
                   "knowledge_project": source["knowledge_project"]},
         )
 
+    @staticmethod
+    def _check_user_paths(workspace, payload: dict) -> None:
+        try:
+            validate_user_source_paths(
+                workspace, (payload.get("message") or "") + "\n" + (payload.get("page_hint") or ""),
+            )
+        except ValueError as exc:
+            # 远端用户按项目 ID 授权；提示可操作的纠正方式，保留服务器目录隐私。
+            raise ApiError(422, "源码路径与任务工作目录不一致，请更正路径或调整工作目录。") from exc
+
     def create(self, owner: str, key: str, payload: dict) -> dict:
         project = self.project(owner, payload["project_id"])
+        self._check_user_paths(project.workspace, payload)
         return self.queue.enqueue(
             owner=owner, key=key, operation="start", payload=payload,
             task={"workflow": payload["workflow"], "project_id": payload["project_id"],
@@ -146,22 +192,48 @@ class ApiService:
         version = session.version if session else None
         if payload["expected_version"] != version:
             raise ApiError(409, "任务版本已变化，请重新查询后提交")
+        if operation in {"message", "resume"} and payload.get("message"):
+            self._check_user_paths(task["workspace"], payload)
         if operation == "message":
             if session is None:
                 raise ApiError(409, "任务尚未建立，请等待创建操作完成")
-            if session.task_state in {TaskState.PAUSED, TaskState.RECOVERY_REQUIRED}:
+            if not workflow_actions(session).can_send:
+                if session.task_state == TaskState.CANCELLED:
+                    raise ApiError(409, "任务已取消")
                 raise ApiError(409, "任务需要显式只读恢复")
-            if session.task_state == TaskState.CANCELLED:
-                raise ApiError(409, "任务已取消")
         elif operation in {"approve", "reject"}:
-            self.verify_approval(task, session, payload)
+            self.verify_approval(task, session, payload, grant=operation == "approve")
+        elif operation == "finish_trace":
+            if (task["workflow"] != "incident" or session is None
+                    or session.cycle_number != payload["cycle_number"]
+                    or not session.can_finish_trace):
+                raise ApiError(409, "当前轮次没有可按直接原因收束的上游调查")
+            if payload.get("job_id"):
+                from autocoding_agent.services.incident.tracing import request_finish_trace
+
+                store = self.sessions["incident"]
+
+                def finish_running():
+                    try:
+                        request_finish_trace(
+                            store, store.database, session.id,
+                            expected_cycle=payload["cycle_number"],
+                            expected_version=payload["expected_version"],
+                        )
+                    except (ValueError, StaleTaskVersion) as exc:
+                        raise ApiError(409, "调查状态已变化，请重新查询任务") from exc
+
+                return self.queue.enqueue(
+                    owner=owner, key=key, operation=operation, payload=payload, task_id=task_id,
+                    request_running_finish=finish_running,
+                )
         elif operation == "resume":
             latest = self.queue.latest_job(task_id)
-            recovery_state = session and session.task_state in {
-                TaskState.PAUSED, TaskState.RECOVERY_REQUIRED
-            }
-            if latest["status"] not in {"recovery_required", "cancelled"} and not recovery_state:
+            if not self._task_actions(session, latest["status"]).can_resume:
                 raise ApiError(409, "此任务不需要恢复")
+            if payload.get("message") and (task["workflow"] != "incident" or session is None
+                    or session.task_state not in {TaskState.PAUSED, TaskState.RECOVERY_REQUIRED}):
+                raise ApiError(409, "只有已暂停、可只读恢复的异常调查支持随恢复提交补充材料")
         elif operation == "git_sync":
             self.git(owner, task)
             if session is None:
@@ -204,6 +276,7 @@ class ApiService:
         task = self.task(owner, task_id)
         job = self.queue.latest_job(task_id)
         session = self.session(task)
+        actions = self._task_actions(session, job["status"], job["operation"])
         execution = self.scheduler.status(task["workflow"], self.queue.domain_id(task_id))
         if execution is not None:
             execution = {key: execution[key] for key in (
@@ -217,7 +290,7 @@ class ApiService:
             summary = (format_incident_summary(decision, session=session)
                        if task["workflow"] == "incident"
                        else decision.message)
-        # 不返回本机目录、运行原始日志、系统提示词、凭据或原始 SQL 行。
+        # 宿主审计标明哪些业务查询已执行、哪些被引用。只返回有界脱敏样本。
         result = None
         if decision:
             fields = ("assessment", "evidence", "next_actions", "approval", "changed_files",
@@ -225,6 +298,8 @@ class ApiService:
                 "assessment", "page", "diagnosis", "findings", "recommended_actions", "question"
             )
             result = decision.model_dump(mode="json", include=set(fields))
+            if task["workflow"] == "incident":
+                result["query_evidence"] = incident_query_evidence(session)
         pending = None
         if task["workflow"] == "development" and session and session.pending_approval:
             pending = {"approval_id": self.approval_id(session),
@@ -245,10 +320,15 @@ class ApiService:
                 session and session.task_state in {TaskState.PAUSED, TaskState.RECOVERY_REQUIRED}
             ),
             "summary": summary, "result": result, "pending_approval": pending,
-            "can_remediate": bool(
-                task["workflow"] == "incident" and session and session.can_remediate
-            ),
-            "messages": [{"role": item.role.value, "content": item.content}
+            **({
+                "trace_budget_exhausted": session.trace_budget_exhausted,
+                "trace": session.trace.model_dump(mode="json", include={
+                    "cause_status", "direct_cause", "root_cause", "next_step",
+                    "evidence", "root_evidence",
+                }) if session.trace else None,
+            } if session and task["workflow"] == "incident" else {}),
+            "can_remediate": actions.can_remediate, "available_actions": asdict(actions),
+            "messages": [{"role": item.role.value, "content": public_message_text(session, item)}
                          for item in session.messages if item.role != MessageRole.SYSTEM][-100:]
             if session else [],
         }

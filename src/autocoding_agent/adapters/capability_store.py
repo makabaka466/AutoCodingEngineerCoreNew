@@ -608,7 +608,8 @@ def pinned_markdown_entries(directory: Path, project: str | None = None) -> list
     if project:
         selected = (pinned_root / project / f"{project}.md").resolve()
         documents = (
-            [selected, selected.with_name("navigation.md")]
+            [selected, selected.with_name("navigation.md"),
+             selected.parent / "shared/business_flow.md"]
             if selected.is_relative_to(pinned_root.resolve()) else []
         )
     else:
@@ -616,8 +617,11 @@ def pinned_markdown_entries(directory: Path, project: str | None = None) -> list
     for document in documents:
         if not document.is_file():
             continue
-        title = _markdown_title(document.read_text(encoding="utf-8"))
         relative = document.relative_to(directory).as_posix()
+        if document.name == "business_flow.md" and document.parent.name == "shared":
+            entries.append(f"- [业务流程与数据流转]({relative}) — 按需核对上游写入和下游读取。")
+            continue
+        title = _markdown_title(document.read_text(encoding="utf-8"))
         entries.append(f"- [{title}]({relative}) — 用户维护的当前工作区基础知识。")
     return entries
 
@@ -638,17 +642,21 @@ def sync_knowledge_documents(
         sources = [selected]
     else:
         sources = list(source_root.rglob("*.md"))
-    # 入口规则只同步所选项目，不聚合其它项目，正文仍由模型按定位阶段读取。
+    # 共享知识仅随所选项目挂载；清空流转文档后立即从只读视图及索引撤下。
     if project and source_root.name in {"development", "incident"}:
-        navigation = source_root.parent / "navigation" / project / f"{project}.md"
-        target = pinned_root / project / "navigation.md"
-        if navigation.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            content = navigation.read_text(encoding="utf-8")
+        for domain, filename in (
+            ("navigation", "navigation.md"),
+            ("business_flow", "shared/business_flow.md"),
+        ):
+            shared = source_root.parent / domain / project / f"{project}.md"
+            target = pinned_root / project / filename
+            content = shared.read_text(encoding="utf-8") if shared.is_file() else None
+            if content is None or (domain == "business_flow" and not content.strip()):
+                target.unlink(missing_ok=True)
+                continue
             if not target.is_file() or target.read_text(encoding="utf-8") != content:
+                target.parent.mkdir(parents=True, exist_ok=True)
                 atomic_capability_text(target, content)
-        elif target.is_file():
-            target.unlink()  # 删除已移除规则的缓存，避免继续使用过期入口说明。
     for source in sources:
         target = pinned_root / source.relative_to(source_root)
         target.parent.mkdir(parents=True, exist_ok=True)

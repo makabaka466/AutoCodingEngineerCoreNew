@@ -7,7 +7,7 @@ from typing import Generic, Protocol, TypeVar
 
 from pydantic import BaseModel
 
-from autocoding_agent.core.models import AgentUsage, RuntimeTurn
+from autocoding_agent.model.runtime.turn import AgentUsage, RuntimeTurn
 from autocoding_agent.ports.runtime import RuntimeEventSink
 
 StructuredOutputT = TypeVar("StructuredOutputT", bound=BaseModel)

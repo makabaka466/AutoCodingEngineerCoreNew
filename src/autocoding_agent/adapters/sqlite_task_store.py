@@ -145,6 +145,9 @@ class SQLiteTaskStore:
             self._restore_mutable_store_fields(session, original_revision, original_sequences)
             raise
 
+    def list_project_history(self, project):
+        return self.database.list_project_history(project, "goal")
+
     def list(self) -> list[AgentSession]:
         with closing(self.database.connect()) as connection:
             rows = connection.execute(

@@ -92,6 +92,21 @@ def test_cross_project_selection_never_executes(catalog):
     assert calls == []
 
 
+def test_procedure_metadata_requires_authorized_business_source(catalog):
+    service, calls, _ = catalog
+    snapshot = service.snapshot("project-a")
+    q = DataQuery(name="read_rule", purpose="只读定义", query_kind="procedure_definition",
+                  procedure={"schema_name": "dbo", "name": "rule"})
+    with pytest.raises(ValueError, match="仅适用于项目业务查询"):
+        service.execute(snapshot, q, "page_lookup")
+    with pytest.raises(ValueError, match="不属于"):
+        service.execute(snapshot, q.model_copy(update={"datasource_id": "ds-other"}), None)
+    access = TaskDatabaseAccess(service, object(), None)
+    with pytest.raises(ValueError, match="项目绑定"):
+        access.execute(AgentSession(workspace=".", goal="legacy"), q)
+    assert not calls
+
+
 def test_ambiguous_sources_do_not_choose_first(catalog):
     service, calls, _ = catalog
     service.bind_project("project-a", ProjectDataSources(source_ids=["ds-menu", "ds-business"]))
@@ -259,6 +274,34 @@ def test_development_partial_batch_failure_keeps_successful_source(catalog, tmp_
     assert session.query_observations[0].source.datasource_id == "ds-menu"
     assert session.query_observations[1].status == "failed"
     assert session.query_observations[1].datasource_id == "ds-other"
+
+
+def test_incident_partial_batch_failure_keeps_stage_and_completed_evidence(catalog, tmp_path):
+    service, calls, _ = catalog
+    runtime = ScriptedStructuredRuntime([
+        IncidentDecision(
+            status=IncidentStatus.QUERY_REQUIRED, message="核对候选",
+            query_stage=IncidentQueryStage.PAGE_LOOKUP,
+            queries=[query(), query("ds-other").model_copy(update={"name": "other"})],
+        ),
+        IncidentDecision(
+            status=IncidentStatus.NEEDS_INPUT, message="请确认页面", question="是订单页吗？"
+        ),
+    ])
+    app = build_incident_application(service.settings, runtime=runtime)
+    app._engine.capabilities.knowledge_root = None
+
+    outcome = app.start(tmp_path, "订单页面异常", project="project-a")
+    session = app.get_session(outcome.session_id)
+    assert calls == [("ds-menu", "ds-menu")]
+    completed, failed = session.query_observations
+    assert (completed.status, completed.source.datasource_id, completed.returned_rows) == (
+        "succeeded", "ds-menu", 1,
+    )
+    assert (failed.status, failed.datasource_id, failed.source) == ("failed", "ds-other", None)
+    assert completed.stage == failed.stage == "page_lookup"
+    assert session.query_rounds == session.query_repair_rounds == 1
+    assert session.page_query_rounds == 0
 
 
 def test_restart_reads_snapshot_and_blocks_changed_connection(catalog, tmp_path):

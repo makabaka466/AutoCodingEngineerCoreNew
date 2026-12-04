@@ -8,6 +8,7 @@ from autocoding_agent.adapters.claude_code import ClaudeCodeSearchPolicyError
 from autocoding_agent.application import build_application
 from autocoding_agent.config import Settings
 from autocoding_agent.core.models import AgentDecision, AgentUsage, RuntimeResult
+from autocoding_agent.core.recovery.context import public_message_text
 from autocoding_agent.core.runtime.models import RuntimeActivity, RuntimeEventKind
 from autocoding_agent.core.search_policy import SearchPolicyViolation
 from autocoding_agent.incident.application import build_incident_application
@@ -94,7 +95,15 @@ def test_budget_pause_survives_restart_and_resumes_with_evidence(tmp_path, workf
     assert "SaveBinding" in context
     assert "待核对" in context
     assert '"search_calls": 30' in context
-    assert app.get_session(paused.session_id).runs[0].status.value == "interrupted"
+    restored = app.get_session(paused.session_id)
+    assert restored.runs[0].status.value == "interrupted"
+    user_inputs = [item for item in restored.messages if item.role.value == "user"]
+    assert len(user_inputs) == 2 and user_inputs[1].content == "继续"
+    # 老版本存过相同的模型输入，只折叠确实由恢复命令生成的气泡。
+    legacy_resume = user_inputs[1].model_copy(update={"content": context})
+    assert public_message_text(restored, legacy_resume) == "继续"
+    original_input = user_inputs[0].model_copy(update={"content": context})
+    assert public_message_text(restored, original_input) == context
 
 
 @pytest.mark.parametrize("workflow", ["development", "incident"])

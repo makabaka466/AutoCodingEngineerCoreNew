@@ -86,6 +86,7 @@ class QueueStore:
     def enqueue(
         self, *, owner: str, key: str, operation: str, payload: dict,
         task: dict | None = None, task_id: str | None = None,
+        request_running_finish: Callable[[], None] | None = None,
     ) -> dict:
         intent = json.dumps([operation, task_id, payload], sort_keys=True, ensure_ascii=False)
         fingerprint = hashlib.sha256(intent.encode()).hexdigest()
@@ -130,12 +131,28 @@ class QueueStore:
             else:
                 self._task(db, task_id, owner)
                 latest = db.execute(
-                    "SELECT status FROM jobs WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                    "SELECT * FROM jobs WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
                     (task_id,),
                 ).fetchone()
+                if request_running_finish is not None:
+                    # 与领取、完成及启动下一项操作互斥。过期按钮不能中断其他轮次。
+                    if (not latest or latest["id"] != payload["job_id"]
+                            or latest["status"] != "running"
+                            or latest["operation"] not in {"start", "message", "resume"}):
+                        raise ApiError(409, "当前调查操作已变化，请刷新任务")
+                    request_running_finish()
+                    db.execute(
+                        "INSERT INTO job_key_aliases(owner,key,fingerprint,job_id) VALUES(?,?,?,?)",
+                        (owner, key, fingerprint, latest["id"]),
+                    )
+                    self._event(db, task_id, latest["id"], "finish_trace_requested",
+                                {"cycle_number": payload["cycle_number"]})
+                    return self.public_job(dict(latest))
                 if latest and latest["status"] in {"queued", "running"}:
                     raise ApiError(409, "此任务已有待执行或运行中的操作")
-                if latest and latest["status"] == "recovery_required" and operation != "resume":
+                if latest and latest["status"] == "recovery_required" and operation not in {
+                    "resume", "finish_trace",
+                }:
                     raise ApiError(409, "上次操作中断，请先显式恢复")
             job_id = str(uuid4())
             stamp = now()
@@ -227,10 +244,11 @@ class QueueStore:
         return self.public_job(dict(row))
 
     def original_operation(self, task_id: str) -> tuple[str, dict]:
+        """取最近一次建任务意图；失败后重新选方案不能恢复到旧编号。"""
         with closing(self.connect()) as db:
             row = db.execute(
                 "SELECT operation, payload FROM jobs WHERE task_id=? "
-                "AND operation IN ('start', 'remediate') ORDER BY rowid LIMIT 1", (task_id,)
+                "AND operation IN ('start', 'remediate') ORDER BY rowid DESC LIMIT 1", (task_id,)
             ).fetchone()
         if row is None:
             raise ApiError(409, "没有可恢复的初始操作")

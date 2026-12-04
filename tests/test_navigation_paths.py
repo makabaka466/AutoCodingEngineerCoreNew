@@ -4,6 +4,22 @@ import pytest
 from pydantic import ValidationError
 
 from autocoding_agent.navigation_paths import PathMappingRule, resolve_navigation_path
+from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+
+
+def test_explicit_source_cannot_be_confused_with_another_working_copy(tmp_path):
+    workspace = tmp_path / "MES (gitCommit)"
+    workspace.mkdir()
+    other = tmp_path / "MES (gitnew)" / "MESClient" / "StorageScan.cs"
+    valid = workspace / "MESClient" / "StorageScan.cs"
+    validate_user_source_paths(workspace, f'请检查 "{valid}" 的失败分支')
+    for text in (f"源码路径：{other}", f"工作目录：{other.parent}", f"{valid}\n{other}"):
+        with pytest.raises(ValueError, match="修改工作目录") as mismatch:
+            validate_user_source_paths(workspace, text)
+        assert str(workspace) in str(mismatch.value) and str(other.parent) in str(mismatch.value)
+    # 截图、服务器堆栈和接口 URL 是证据，不要求它们位于项目源码目录。
+    validate_user_source_paths(workspace, f"{other.with_suffix('.png')}\nat Save() in {other}:41")
+    validate_user_source_paths(workspace, "https://example.org/api/Query.cs 触发 500，请查 Save()")
 
 
 def test_namespace_uses_explicit_project_root_mapping(tmp_path):

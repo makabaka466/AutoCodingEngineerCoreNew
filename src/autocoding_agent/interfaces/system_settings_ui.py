@@ -56,6 +56,13 @@ ACCENT = "#2563EB"
 SUCCESS = "#15803D"
 DANGER = "#DC2626"
 
+KNOWLEDGE_DOMAINS = {
+    "入口定位": KnowledgeDomain.NAVIGATION,
+    "业务流程与数据流转": KnowledgeDomain.BUSINESS_FLOW,
+    "开发": KnowledgeDomain.DEVELOPMENT,
+    "异常处理": KnowledgeDomain.INCIDENT,
+}
+
 
 class SystemSettingsDialog:
     """Central model and database configuration used by development and incidents."""
@@ -571,7 +578,7 @@ class SystemSettingsDialog:
         tk.Label(
             tab,
             text=(
-                "每个项目绑定独立目录和两份知识文件；旧会话仍使用创建时的目录。"
+                "每个项目绑定独立目录和知识文件，旧会话仍使用创建时的目录。"
             ),
             font=("Microsoft YaHei UI", 8),
             fg=MUTED,
@@ -602,13 +609,13 @@ class SystemSettingsDialog:
         branch_row = tk.Frame(tab, bg=CARD)
         branch_row.grid(row=1, column=0, sticky="ew", padx=26, pady=(2, 8))
         branch_row.grid_columnconfigure(5, weight=1)
-        self._inline_row_label(branch_row, "流程", 0)
+        self._inline_row_label(branch_row, "知识类型", 0)
         self.knowledge_domain_combo = ttk.Combobox(
             branch_row,
             textvariable=self.knowledge_domain_var,
-            values=["入口定位", "开发", "异常处理"],
+            values=tuple(KNOWLEDGE_DOMAINS),
             state="readonly",
-            width=10,
+            width=18,
             font=("Microsoft YaHei UI", 9),
         )
         self.knowledge_domain_combo.grid(row=0, column=1, padx=(8, 16), ipady=4)
@@ -982,7 +989,7 @@ class SystemSettingsDialog:
         for variable in (self.workspace_name_var, self.workspace_path_var,
                          self.git_remote_var, self.git_branch_var):
             variable.set("")
-        self._set_workspace_status("保存项目后自动创建开发和异常两份空知识文件。", MUTED)
+        self._set_workspace_status("保存项目后自动创建该项目的空知识文件。", MUTED)
 
     def _select_workspace_project(self, _event: tk.Event[tk.Misc]) -> None:
         project = next(p for p in self.projects if p.name == self.workspace_choice_var.get())
@@ -1007,16 +1014,12 @@ class SystemSettingsDialog:
         state = WorkspaceConfigState(config=project, available=True)
         self._load_workspace_state(state)
         self._refresh_knowledge(preferred_branch=project.name)
-        self._set_workspace_status("项目已保存，入口定位、开发和异常知识文件均已准备。", SUCCESS)
+        self._set_workspace_status("项目已保存，可在 MD 能力配置中维护该项目的知识。", SUCCESS)
         if self.on_workspace_saved:
             self.on_workspace_saved(state)
 
     def _knowledge_domain(self) -> KnowledgeDomain:
-        return {
-            "入口定位": KnowledgeDomain.NAVIGATION,
-            "异常处理": KnowledgeDomain.INCIDENT,
-            "开发": KnowledgeDomain.DEVELOPMENT,
-        }[self.knowledge_domain_var.get()]
+        return KNOWLEDGE_DOMAINS[self.knowledge_domain_var.get()]
 
     def _refresh_knowledge(
         self,
@@ -1061,7 +1064,7 @@ class SystemSettingsDialog:
         self.knowledge_editor.insert("1.0", content)
         self.knowledge_editor.edit_modified(False)
         self.knowledge_path_var.set(self.knowledge_service.relative_path(path))
-        self._loaded_knowledge = (domain.value, branch)
+        self._loaded_knowledge = (self.knowledge_domain_var.get(), branch)
         self._set_knowledge_status("已加载该项目的唯一知识文档，可编辑或保存为空。", SUCCESS)
 
     def _clear_knowledge_editor(self) -> None:
@@ -1085,10 +1088,10 @@ class SystemSettingsDialog:
         self.knowledge_editor.edit_modified(False)
         self.knowledge_path_var.set(self.knowledge_service.relative_path(path))
         self._loaded_knowledge = (
-            self._knowledge_domain().value,
+            self.knowledge_domain_var.get(),
             self.knowledge_branch_var.get(),
         )
-        self._set_knowledge_status("知识已保存；下次调用自动加载，RAG 需手动重建。", SUCCESS)
+        self._set_knowledge_status("知识已保存，下次调用时可按需读取。", SUCCESS)
         return True
 
     def _on_knowledge_domain_changed(self, _event: tk.Event[tk.Misc]) -> None:
@@ -1116,10 +1119,8 @@ class SystemSettingsDialog:
     def _restore_loaded_knowledge_selection(self) -> None:
         if self._loaded_knowledge is None:
             return
-        domain, branch = self._loaded_knowledge
-        self.knowledge_domain_var.set(
-            {"incident": "异常处理", "navigation": "入口定位", "development": "开发"}[domain]
-        )
+        label, branch = self._loaded_knowledge
+        self.knowledge_domain_var.set(label)
         self.knowledge_branch_var.set(branch)
 
     def _set_knowledge_status(self, message: str, color: str) -> None:

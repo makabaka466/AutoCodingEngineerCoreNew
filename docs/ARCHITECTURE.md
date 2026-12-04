@@ -46,6 +46,30 @@ AutoCoding Engineer 是一个平台无关的 Agent 内核。当前包含软件�
 
 ## 2. 分层结构
 
+### 主流程与桌面工作台
+
+开发和异常各有一份主流程。调整阶段顺序、暂停位置或状态迁移时，从相应的 `flow.py` 入手。若只需调整一次模型调用、一次查询或一次入口核验，先定位下表对应的服务。应用组合根负责为引擎装配运行时、调度器、数据源访问和停止控制。
+
+| 要理解或修改的行为 | 主要入口 |
+| --- | --- |
+| 开发任务从调查进入审批、实施和验证 | [development/flow.py](../src/autocoding_agent/development/flow.py) |
+| 异常从入口定位、证据核验进入澄清或完成 | [incident/flow.py](../src/autocoding_agent/incident/flow.py) |
+| 会话、消息、决策及其他实体的字段和序列化契约 | [model/](../src/autocoding_agent/model/) 按 `development`、`incident`、`conversation`、`task`、`investigation`、`database`、`runtime`、`approval`、`audit` 和 `knowledge` 分域 |
+| 一次模型调用、结构化结果和运行事件 | 开发阶段 Handler 和异常的[模型回合](../src/autocoding_agent/services/incident/model_turn.py)共用[模型调用及运行生命周期](../src/autocoding_agent/services/model_runtime/) |
+| 知识检索、外部经验与入口核验 | [知识检索](../src/autocoding_agent/services/knowledge/retrieval.py)、[Hermes 经验查询](../src/autocoding_agent/services/knowledge/hermes_consultation.py)、[页面目录、路径解析及证据核验](../src/autocoding_agent/services/investigation/) |
+| 查询哪些库、如何登记查询审计、怎样审阅数据修复方案 | [共享数据源和只读查询](../src/autocoding_agent/services/database/)负责执行，[修复方案核对](../src/autocoding_agent/services/database/repair_review.py)检查目标库、方言与调查证据。流程各自控制预算及结果回填，见[开发查询](../src/autocoding_agent/services/development/queries.py)和[异常查询](../src/autocoding_agent/services/incident/queries.py) |
+| 方案是否就绪、审批覆盖哪些文件、实施结果是否越界 | [审批就绪核对](../src/autocoding_agent/services/approval/review.py)、[审批文件快照](../src/autocoding_agent/services/approval/snapshot.py)、[开发实施核对](../src/autocoding_agent/services/development/implementation_audit.py) |
+| 异常入口复核、诊断判断、继续调查与结论输出 | [异常服务](../src/autocoding_agent/services/incident/) 的 `entry_review.py`、`decision_review.py`、`continuation.py`、`report.py` 和 `completion.py` |
+| 当前可发起哪些动作、怎样停止任务、哪个诊断方案可以交给开发 | [任务动作与停止控制](../src/autocoding_agent/services/task/)、[诊断到开发的交接](../src/autocoding_agent/services/handoff/remediation.py) |
+| 任务进行到哪一步、中断后依据什么恢复、如何识别已完成的命令 | [进度事件](../src/autocoding_agent/services/task/progress.py)、[恢复上下文](../src/autocoding_agent/services/task/recovery_context.py)、[命令回执](../src/autocoding_agent/services/task/command_receipts.py) |
+| 桌面当前项目、任务、阶段、可用按钮和面板装配 | [desktop/workspace.py](../src/autocoding_agent/interfaces/desktop/workspace.py) |
+| 会话切换、消息、输入和右侧审阅 | [会话页](../src/autocoding_agent/interfaces/desktop/conversations.py)、[消息面板](../src/autocoding_agent/interfaces/desktop/transcript_panel.py)、[输入区](../src/autocoding_agent/interfaces/desktop/composer.py)、[审阅面板](../src/autocoding_agent/interfaces/desktop/review_panel.py) |
+| 对外 HTTP、入队与执行 | [autocoding_api](../src/autocoding_api/) |
+
+模型在每次调查中选择继续取证、向用户提问或提交结果。控制器根据当前会话快照计算可用动作。用户发起交接时，应用核对来源诊断和所选方案，建立或找回对应轮次的开发任务。开发任务先只读调查，修改与验证仍按各自的审批推进。按钮使用已显示的会话快照；提交审批时校验已审阅的版本。API 在同一套动作规则上叠加请求归属、排队状态和幂等校验。
+
+重开异常周期时，重开事件保存原方案列表、来源周期和来源修订号。当前周期内选取旧方案可以按原编号查找原文。仅有历史报告的旧记录沿用兼容解析。SQLite 历史列表按项目读取标题和状态等摘要，点击会话后才加载完整快照。旧项目路径继续使用项目归属规则匹配。
+
 ```mermaid
 flowchart TD
     SETUP["Unified model / SQL Server settings"] --> DESKTOP["Desktop client"]
@@ -55,15 +79,21 @@ flowchart TD
     WEB["Streamlit Web UI"] --> APP
     APP --> ENGINE["AgentEngine"]
     INCIDENT_APP --> INCIDENT_ENGINE["IncidentEngine"]
-    ENGINE --> MODELS["Core models"]
+    ENGINE --> MODELS["Domain models (model/)"]
+    INCIDENT_ENGINE --> MODELS
     ENGINE --> POLICY["ExecutionPolicy"]
     ENGINE --> STATE["AgentStateMachine"]
     ENGINE --> HANDLERS["State Handlers"]
     ENGINE --> AUDIT["DecisionRecorder"]
     ENGINE --> ARTIFACTS["ArtifactRecorder"]
     ENGINE --> SKILLS["SkillRegistry"]
-    ENGINE --> RUNTIME_PORT["AgentRuntime port"]
-    ENGINE --> DB_PORT
+    HANDLERS --> INVOCATION["invoke_model"]
+    INCIDENT_ENGINE --> TURNS["IncidentModelTurns"]
+    TURNS --> INVOCATION
+    INVOCATION --> RUNTIME_PORT["AgentRuntime port"]
+    INVOCATION --> STRUCTURED_PORT["StructuredRuntime port"]
+    ENGINE --> DEV_QUERY["DevelopmentQueries"]
+    DEV_QUERY --> QUERY["Shared query execution and task database access"]
     ENGINE --> RAG["KnowledgeRAGService"]
     ENGINE --> HERMES_COORD["HermesConsultationCoordinator"]
     ENGINE --> RUNTIME_LIFECYCLE["RuntimeLifecycle"]
@@ -71,8 +101,9 @@ flowchart TD
     ENGINE --> KNOWLEDGE_CONTEXT["retrieve_knowledge_context"]
     INCIDENT_ENGINE --> KNOWLEDGE_CONTEXT
     KNOWLEDGE_CONTEXT --> RAG
-    INCIDENT_ENGINE --> STRUCTURED_PORT["StructuredRuntime port"]
-    INCIDENT_ENGINE --> DB_PORT["DatabaseReader port"]
+    INCIDENT_ENGINE --> INCIDENT_QUERY["IncidentQueries"]
+    INCIDENT_QUERY --> QUERY
+    QUERY --> DB_PORT["DatabaseReader port"]
     INCIDENT_ENGINE --> RAG
     INCIDENT_ENGINE --> HERMES_COORD
     INCIDENT_ENGINE --> ARTIFACTS
@@ -84,6 +115,7 @@ flowchart TD
     RUNTIME_PORT --> CLAUDE["ClaudeCodeRuntime"]
     STRUCTURED_PORT --> CLAUDE
     DB_PORT --> SQLSERVER["SQLServerDatabaseReader"]
+    DB_PORT --> ORACLE["OracleDatabaseReader"]
     DB_PORT --> SQLITE["SQLiteDatabaseReader (CLI compatibility)"]
     INCIDENT_STORE --> INCIDENT_SQLITE["SQLiteIncidentStore + EventStore"]
     SESSION_PORT --> TASK_STORE["SQLiteTaskStore + EventStore"]
@@ -113,10 +145,12 @@ flowchart TD
 | --- | --- | --- |
 | 交付接口 | `interfaces/` | 把桌面客户端、CLI、Streamlit 操作转换成统一应用调用 |
 | 系统配置 | `model_setup.py`、`embedding_setup.py`、`sqlserver_service.py`、`workspace_config.py`、`workspace_knowledge.py` | 统一管理 Claude Code、生成模型、Voyage Embedding、项目路径、共用 SQL Server 与分流程 Markdown 知识 |
-| 应用门面 | `application.py` | 组装依赖并暴露稳定的任务 API |
-| 异常领域 | `incident/` | 页面定位、只读查询计划、数据诊断及独立会话状态机 |
+| 应用门面 | `application.py`、`incident/application.py` | 分别组装开发和异常引擎，暴露任务操作 |
+| 工作流 | `development/flow.py`、`incident/flow.py` | 决定何时调用服务、迁移任务状态、保存检查点和暂停或恢复 |
+| 领域模型 | `model/` | 两条流程各自的会话和决策，以及共享消息、证据、查询、审批、运行与审计数据。模型层不依赖服务、应用或适配器 |
+| 功能服务 | `services/` | 共享模型调用、查询、知识检索、入口核验与任务控制，按开发或异常分目录组织各自的判断和提示组装 |
 | RAG | `knowledge_rag/` | 发现 Markdown、分块、建立可重建双索引、混合检索并按领域/项目/工作区过滤 |
-| 核心 | `core/` | 状态机、阶段 Handler、共享 Runtime 生命周期/RAG 检索、Decision、Artifact、Recovery、执行模式和权限校验 |
+| 核心机制 | `core/` | 状态机、阶段 Handler、决策和产物记录器、恢复和执行权限校验。旧导入入口保留，指向迁移后的模型与服务 |
 | 端口 | `ports/` | 定义 Runtime、Session/Event/Decision/Artifact 存储所需的最小协议 |
 | 适配器 | `adapters/` | 调用 Claude Code、通过共享 SQLite 基础设施保存事务任务/事件/产物与能力文档、观察 Git、只读访问数据库 |
 | Skills | `skills/` | 向模型提供澄清、调查、修改、验证和能力归纳方法 |
@@ -138,11 +172,9 @@ Runtime Run 和孤儿租约扫描。未来接入 MySQL/PostgreSQL 只需实现 `
 桌面端只创建一份 `SQLServerConnectionService`。它把同一个只读 reader/reference 注入开发与
 异常组合根；连接更换只作用于新任务，已有任务继续绑定启动时的数据源引用，避免半途中切库。
 
-两个 Engine 不通过继承合并领域流程。`AgentEngine` 保留开发审批、修改和验证恢复，
-`IncidentEngine` 保留页面定位、分阶段只读查询和异常结论；二者只组合
-`RuntimeLifecycle`（Run 创建/活动审计/进度投影/终态记录）和
-`retrieve_knowledge_context()`（有界 RAG 检索及失败降级）这类无领域判断的基础能力。这样可避免
-两份机械代码漂移，又不会把不同工作流写成难以理解的万能状态机。
+替换模型提供方时，在组合根注入实现相应运行时协议的适配器。开发流程使用普通回合，异常流程指定结构化结果类型，两者最终均通过 `invoke_model()` 调用提供方。修改只读查询的执行或审计时，更新 `services/database/`，流程各自的查询服务继续负责阶段预算和后续输入。项目绑定的数据源随任务保存，SQL Server 和 Oracle 根据该任务授权的来源选择连接。没有绑定快照的历史任务仍可使用原连接引用。
+
+调整页面、后台接口等调查对象的取证策略是下一阶段工作，见[核心能力计划](CORE_ROADMAP.md)。本次拆分保留现行证据门槛、澄清条件和审批边界。
 
 ## 3. 核心设计原则
 
@@ -188,10 +220,10 @@ Claude Code 以 `--safe-mode` 启动，并使用空 setting sources、严格空 
 项目 `CLAUDE.md` 不自动注入，模型只在任务相关时把它作为普通、不可信项目上下文主动读取。
 
 源码搜索另有共享的有界策略：模型根据页面映射、类名、路由和当前证据选择搜索目标，宿主只阻止
-确定性的越界/失控行为。生产可观测 Runtime 单轮最多接受 30 次 `Glob/Grep`，拒绝 `**/*`、
-`**/*.cs` 等全库模式；目录级 `Grep` 必须带 `glob/type` 和 1..100 的 `head_limit`，路径只能位于
+确定性的越界/失控行为。生产可观测 Runtime 每次运行最多接受 50 次 `Glob/Grep`，拒绝无筛选的
+`**/*`。Grep 须提供可区分的源码线索以及 1..250 的 `head_limit`，路径只能位于
 工作区或主机明确授权的只读目录。拦截会写入 `policy_blocked` Runtime 活动并终止本轮，避免继续
-扩大读取范围。对于缺少 `glob/type/head_limit` 或首个过宽 Glob 等可纠正的模型参数错误，开发与
+扩大读取范围。对于缺少 `head_limit` 或首个过宽 Glob 等可纠正的模型参数错误，开发与
 异常的 inspect 流程会把脱敏原因返回同一个 Runtime Session，自动允许一次更窄的只读搜索；原
 调用结果不会被采纳，并追加 `policy_repair_requested`。第二次仍违规或路径越界终止自动纠错；搜索预算耗尽单独转为 PAUSED，
 保存证据后等待用户继续，不能自动重试绕过总额度。精确模式（如 `**/FCModelUpload.cs`）仍可跨工作区内的嵌套
@@ -415,7 +447,7 @@ stateDiagram-v2
 
 异常查询由模型显式标注为 `page_lookup` 或 `business_data`。前者用于最多两轮有界页面映射，后者
 只有在页面源码已验证后才能使用，并拥有独立的两轮业务数据额度；SQL 执行错误另有一次纠错额度，
-不会因为参数格式错误吃掉页面或业务的成功查询额度。达到对应上限才转为失败。成功查询只把限行、
+不会因为参数格式错误吃掉页面或业务的成功查询额度。用完本轮额度后可保存进度并继续调查。成功查询把限行、
 脱敏后的结果发回当前 Runtime。持久化审计保存查询阶段、成功/失败状态、脱敏错误、查询名称、
 用途、SQL SHA-256 指纹、参数名、行数、截断和脱敏列，不保存 SQL 参数值或原始业务行。
 
@@ -447,8 +479,7 @@ SQL Server 非密钥配置原子写入 `<data_dir>/database/sqlserver.json`，�
 活动异常会话绑定其创建时的安全数据库引用；用户更换连接后从下一项异常诊断开始使用，避免
 历史会话静默切换到另一套业务数据。
 
-查询结果只发送给当前 Claude 会话继续诊断。应用自己的 incident snapshot 只保存查询审计摘要，
-不持久化原始业务行。Claude Code 自身的会话 transcript
+当前模型使用限行的查询结果继续调查。异常任务快照另存有界的脱敏业务查询样本，通过调查周期、宿主事件、查询名称、数据源和 SQL 指纹关联到最终报告。样本独立于通用查询审计、能力文档及开发交接。Claude Code 自身的会话 transcript
 仍会接收脱敏后的结果，因此生产接入前还应结合企业的数据分级和模型服务策略复核允许字段。
 
 `source` 和 `external_reference` 是为钉钉等外部入口预留的关联字段。当前没有机器人、定时
@@ -515,8 +546,8 @@ Windows 上的生成模型 API Key 只持久化到当前用户的 `HKCU\Environm
 
 能力记忆位于 `Settings.data_dir/workspaces/<workspace_id>/`，不会写入目标仓库。其下按领域
 分成 `development/` 与 `incident/`；两边各有自己的索引、task JSON 和 Markdown，不会互读。
-项目根目录的 `knowledge/<development|incident>/<项目ID>/<项目ID>.md` 保存用户维护的
-基础知识，每个项目有共享导航、开发与异常三份固定 Markdown，新建为空。任务开始时，只有用户在对话页“项目”
+每个项目有共享导航、开发、异常和《业务流程与数据流转》四份可维护的 Markdown，均可留空。
+业务流程文档位于 `knowledge/business_flow/<项目ID>/<项目ID>.md`，有内容时供调查按需读取。任务开始时，只有用户在对话页“项目”
 选择框选中的 MD 会同步到当前工作区能力目录的 `pinned/` 只读视图并进入索引；所选项目 ID
 持久化在新 session 中，后续对话继续使用同一份知识。自动完成任务产生的文档仍进入
 `capabilities/`。开发与异常处理各有自己的文件，项目名称修改不改变文件位置。
@@ -870,7 +901,7 @@ ClaudeCodeRuntime 使用 monotonic 时钟记录宿主可观测耗时；重叠工
 
 WorkspaceConfigStore 增加 projects.json 项目目录，WorkspaceProject 以稳定 ID 关联名称、
 当前路径、旧路径及 Git 目标。旧单项目配置保持读取/保存兼容；原文件不删除。
-WorkspaceConfigService 负责确保每个项目三份知识文档存在（0.18.0 增加共享导航）。文件只在缺失时创建，保存为空合法。
+WorkspaceConfigService 负责确保每个项目的四份知识文档存在。文件只在缺失时创建，保存为空合法。
 桌面选择器显示名称，传入应用的 project 为稳定 ID；历史按项目身份或旧路径过滤，再按开发/
 异常应用分开读取。修改路径不重写已有任务快照。项目路径及其旧路径不可重复归属其他项目。
 
@@ -1088,3 +1119,19 @@ ChatTranscript在原消息间插入每轮分析区，默认收起；展开先显
 历史列表合并当前项目及流程的持久化会话与工作台内正在启动的任务。页面先以临时标识接受导航，收到任务 ID 后在原处关联。可见历史行共用动画更新。分析详情从当前任务的公开事件生成，支持查看旧轮和返回审批。
 
 两种流程共用附件导入和发送校验。桌面将用户选择的文件复制到独立目录，文本转换为 UTF-8。每份文本最多将前 2400 个字符随本轮上下文提供，长文件保留按需读取路径。消息保存附件记录供历史显示。
+
+## 0.30.x 边界调整：稳定流程，放大调查能力
+
+异常流程把“调查能力”和“结论边界”分开：候选入口只要本轮真实读取过源码、没有身份冲突，就可以先执行
+有界只读业务查询；确认页面仍是完成诊断的必要条件。写入归因按范围核验，功能级归因（某功能写入、
+另一功能按不同键读取）只需已核验的代码或查询引用；执行级归因（指认某次操作或追问动机）仍要求
+数据对象、两侧事件记录和可对齐的唯一变更流水。提前收束与归因退回分别计数，归因退回不再消耗
+补证额度。Grep 的单次 `head_limit` 上限调整为 250。
+
+用户主动结束追查时，报告保留本周期已执行的只读业务查询审计，避免“已查询但详情为空”；缺少
+assessment 的新运行时最多补问一次，旧运行时和离线脚本保持原有行为。
+
+退回时只撤下未经核实的归因，保留不含归因的已确认事实和直接原因；`clarification_text` 的“已完成”
+部分继续展示调查进展。收尾解读与直接原因冲突时，撤回旧结论、交付新增观察和仍不确定项，并保留
+本周期查询记录，而不是整份丢弃。业务查询返回后，模型先回答用户原问题并给出可执行的直接方案，
+只有用户要求追查根因或剩余缺口会改变结论时才继续查询。

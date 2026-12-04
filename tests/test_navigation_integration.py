@@ -9,7 +9,7 @@ from test_incident_flow import ScriptedStructuredRuntime
 from test_navigation_catalog import menu, setup
 
 from autocoding_agent.adapters.json_incident_store import JsonIncidentStore
-from autocoding_agent.core.models import AgentDecision
+from autocoding_agent.core.models import AgentDecision, MessageAttachment
 from autocoding_agent.database_models import DataQuery
 from autocoding_agent.datasources import TaskDatabaseAccess
 from autocoding_agent.incident.engine import IncidentEngine
@@ -140,6 +140,7 @@ def test_stop_during_catalog_becomes_pause_not_query_failure(tmp_path, flow):
 @pytest.mark.parametrize(("description", "expects_catalog"), [
     ("采集页面无法保存", True), ("请核对 src/Order1.cs 的保存按钮", False),
     ("后台任务调用 API 失败，没有页面", False), ("Client.Order1 窗体报错", False),
+    ("保存按钮提示异常，堆栈指向 CheckStandard()。", False),
 ])
 def test_first_incident_turn_catalog(tmp_path, description, expects_catalog):
     session, fake, access = configured(tmp_path)
@@ -159,6 +160,24 @@ def test_first_incident_turn_catalog(tmp_path, description, expects_catalog):
         assert kinds.index("database_queries_executed") < kinds.index("runtime_started")
         assert saved.page_query_rounds == 1 and saved.business_query_rounds == 0
         assert "Client.Order1" not in saved.model_dump_json()
+
+
+def test_image_alone_reaches_model_before_any_catalog_read(tmp_path):
+    session, fake, access = configured(tmp_path)
+    screenshot = tmp_path / "screenshot.png"
+    screenshot.write_bytes(b"validated-image")
+    image = MessageAttachment(path=str(screenshot), name=screenshot.name, media_type="image/png",
+                              size_bytes=screenshot.stat().st_size)
+    runtime = ScriptedStructuredRuntime([
+        IncidentDecision(
+            status="needs_input", question="当时做了哪个操作？", message="需区分操作。",
+        ),
+    ])
+    engine = IncidentEngine(runtime, JsonIncidentStore(tmp_path / "tasks"), None)
+    engine.database_access = access
+    engine.start(session.workspace, "见附件", project="ace-one", attachments=[image])
+    assert not fake.calls
+    assert len(runtime.turns) == 1 and str(screenshot) in runtime.turns[0].attachment_paths
 
 
 def test_menu_failure_continues_source_investigation(tmp_path):

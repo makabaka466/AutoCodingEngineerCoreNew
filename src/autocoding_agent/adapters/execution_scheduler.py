@@ -43,9 +43,7 @@ def exclusive_task(method):
             kwargs["session_id"] = task_id
         else:
             task_id = args[0] if args else kwargs["session_id"]
-        workflow = "incident" if engine.sessions.database.layout.tasks == "incident_tasks" else (
-            "development"
-        )
+        workflow = engine.runtime_lifecycle.workflow.value
         with scheduler.reserve(workflow, task_id):
             return method(engine, *args, **kwargs)
     return wrapped
@@ -67,7 +65,7 @@ def scheduled_turn(method):
         session, command = values["session"], values["command"]
         mode = values.get("mode")
         mode = mode.value if mode is not None else "inspect"
-        workflow = "development" if "mode" in values else "incident"
+        workflow = engine.runtime_lifecycle.workflow.value
         engine.state_machine.transition(
             session, {"inspect": TaskState.INSPECTING, "implement": TaskState.IMPLEMENTING,
                       "verify": TaskState.VERIFYING}[mode],

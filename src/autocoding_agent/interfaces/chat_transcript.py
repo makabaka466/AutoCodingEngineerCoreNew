@@ -6,6 +6,7 @@ import hashlib
 import re
 import tkinter as tk
 import unicodedata
+from html import unescape
 
 from autocoding_agent.core.models import MessageAttachment
 from autocoding_agent.incident_attachments import numbered_attachments
@@ -15,7 +16,7 @@ from autocoding_agent.interfaces.desktop_theme import COLORS, RoundedTextBlock
 
 _SECTION_TITLES = {
     "异常总结", "解决方案", "依据", "变更文件", "验证", "数据查询", "能力文档",
-    "发现", "定位页面", "页面代码", "关联代码", "页面匹配依据", "解决方法",
+    "数据库查询证据", "发现", "定位页面", "页面代码", "关联代码", "页面匹配依据", "解决方法",
     "方案概述", "修改内容", "目标效果", "影响与边界", "验证计划", "预览", "修改方案",
 }
 _INLINE = re.compile(r"(\*\*[^\n]+?\*\*|`[^`\n]+`)")
@@ -43,7 +44,7 @@ def insert_markdown(widget: tk.Text, content: str, base: str, render_code=None) 
                           if render_code else (base, "chat_code"))
             continue
         if line.strip().startswith("|") and line.strip().endswith("|"):
-            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            cells = [unescape(cell.strip()) for cell in line.strip()[1:-1].split("|")]
             if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
                 continue
             if not table_widths:
@@ -51,7 +52,7 @@ def insert_markdown(widget: tk.Text, content: str, base: str, render_code=None) 
                 for row in lines[index:]:
                     if not row.strip().startswith("|"):
                         break
-                    rows.append([cell.strip() for cell in row.strip().strip("|").split("|")])
+                    rows.append([unescape(cell.strip()) for cell in row.strip()[1:-1].split("|")])
                 table_widths = [min(30, max(sum(2 if unicodedata.east_asian_width(c) in "WF"
                                               else 1 for c in row[col])
                                           for row in rows if col < len(row)))
@@ -495,11 +496,16 @@ class ChatTranscript:
                     shown = f"{len(content.splitlines())} 行详情，点击展开查看。"
                 else:
                     limit = 600 if index == latest else 300
-                    boundary = content.rfind("\n\n", 0, limit)
-                    excerpt = content[:boundary if boundary > 120 else limit]
+                    body, marker, evidence = content.rpartition("\n\n数据库查询证据\n")
+                    body = body if marker and role == "assistant" else content
+                    boundary = body.rfind("\n\n", 0, limit)
+                    excerpt = body[:boundary if boundary > 120 else limit]
                     shown = "\n".join(excerpt.splitlines()[:14]) + "\n…"
                     if shown.count("```") % 2:
                         shown = shown[:shown.rfind("```")] + "\n…"
+                    if marker and role == "assistant":
+                        # 长方案折叠时仍可看到第一份证据的真实样本及其查询名称。
+                        shown += marker + "\n".join(evidence.splitlines()[:6])
             if role == "user":
                 widget.insert("end", shown + "\n", (base, "chat_source"))
                 self._insert_block(shown)

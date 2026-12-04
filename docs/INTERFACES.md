@@ -561,8 +561,9 @@ Runner/Popen 时跳过本机路径恢复，保留可替换 Runtime 的确定性�
 
 `--safe-mode` 与显式 `--tools/--allowedTools` 组合使用：前者阻止项目或用户自定义项改变本轮
 行为，后者只开放当前状态允许的原生工具。可观测 Runtime 还会检查每个流式 `Glob/Grep`
-调用：单轮组合预算为 30 次；Glob 不接受通配整个仓库或无明确子目录的递归全扩展模式；目录级 Grep 必须设置
-`glob/type` 和 `head_limit=1..100`；显式搜索路径必须位于 workspace、能力目录或附件目录。
+调用。每次 Runtime 运行的 Glob/Grep 组合预算为 50 次，Read 不计数，第 51 次搜索触发预算暂停。
+Glob 不接受通配整个仓库的 `**/*`。Grep 须提供可区分的搜索词及 `head_limit=1..250`。
+显式搜索路径必须位于 workspace、能力目录或附件目录。
 违反策略会产生 `RuntimeEventKind.POLICY_BLOCKED`，审计中只保存工具名、脱敏后的范围信息和阻断
 原因，不保存源码正文。`RuntimePolicyBlockedError` 还携带 policy、operation、脱敏 reason 和是否
 允许纠正；inspect Engine 对可纠正错误最多自动重试一次，并产生 `policy_repair_requested`。修正
@@ -1018,8 +1019,7 @@ automation_candidate: bool
 先做 100 条有界采样并在 SQL 中使用适合方言的 `TOP`/`LIMIT`；已知少量结果时应使用更小限制。
 
 `IncidentOutcome.query_observations` 只包含查询名称、用途、阶段、成功/失败状态、脱敏错误、SQL
-指纹、参数名、返回行数、截断标记和脱敏列。SQL 参数值和原始业务行不会写入运行时数据库；结构化 SQL 只存在于当前模型决定和
-执行调用中，完成后的持久化审计使用指纹。
+指纹、参数名、返回行数、截断标记和脱敏列。`IncidentOutcome.query_evidence` 另外提供本周期成功业务查询明细，`cited` 标记结论引用。任务快照保存有界脱敏样本，通用审计以执行事件、数据源与 SQL 指纹关联记录。
 `IncidentSession.database_reference` 保存该会话的无凭据数据源引用，例如
 `sqlserver://server:1433/database`；它不保存数据库账号、密码或业务数据。
 `IncidentSession` 与开发会话一样保存 `cycle_number/cycle_objective` 和当前轮查询审计起点；另外
@@ -1053,6 +1053,7 @@ schema 元数据。
 | `start PROBLEM --workspace PATH [--page HINT] [--database PATH]` | 创建并运行异常调查 |
 | `send MESSAGE --session-id UUID [--database PATH]` | 补充信息并恢复同一模型会话 |
 | `resume --session-id UUID [--action read_only_inspect|replan|cancel]` | 显式恢复暂停任务 |
+| `finish-trace --session-id UUID [--expected-cycle N]` | 直接原因已确认时结束上游追查，按已核验事实生成方案。运行中的任务会在当前调查步骤完成后处理请求 |
 | `cancel --session-id UUID` | 取消非终态异常任务 |
 | `show --session-id UUID` | 输出最新完整 JSON 结果 |
 | `sessions` | 列出最近异常会话 |
@@ -1419,7 +1420,7 @@ HTTP Worker 的领域 project 使用 ServerConfig 中的 `knowledge_project`，�
 
 | 字段 | 含义 |
 | --- | --- |
-| kind | page / api / background / data / unknown |
+| kind | page / api / background / code（普通源码模块或函数，0.31.0 起） / data / unknown |
 | state | candidate / confirmed / excluded；宿主可降为候选 |
 | label、reason | 对象标识及简短、可核对的身份依据 |
 | source_paths | 工作区相对路径，必须存在；源码引用须关联真实读取及当前指纹 |

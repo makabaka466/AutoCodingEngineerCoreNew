@@ -12,6 +12,7 @@ class KnowledgeDomain(StrEnum):
     DEVELOPMENT = "development"
     INCIDENT = "incident"
     NAVIGATION = "navigation"
+    BUSINESS_FLOW = "business_flow"
 
 
 class WorkspaceKnowledgeError(ValueError):
@@ -43,13 +44,13 @@ class MarkdownKnowledgeService:
         )
 
     def ensure_project(self, project_id: str, *, legacy_name: str | None = None) -> None:
-        """每个项目固定三份用户知识；只创建缺失文件，绝不覆盖用户编辑。"""
+        """补齐当前项目缺失的固定知识文件，保留用户已经维护的内容。"""
         for domain in KnowledgeDomain:
             path = self.branch_path(domain, project_id)
             if path.exists():
                 continue
             content = ""
-            if legacy_name:
+            if legacy_name and domain != KnowledgeDomain.BUSINESS_FLOW:
                 branches = [b for b in self.list_branches(domain) if not b.startswith("ace-")]
                 # 多份旧知识无法推断归属时全部保留原文件，不猜测合并。
                 source = legacy_name if legacy_name in branches else (

@@ -5,16 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from autocoding_agent.core.models import (
-    AgentMode,
-    ChatMessage,
-    RuntimeResult,
-    RuntimeTurn,
-)
 from autocoding_agent.core.policies import ExecutionPolicy
-from autocoding_agent.core.runtime.models import RuntimeActivity
-from autocoding_agent.core.state_machine.models import TaskState
+from autocoding_agent.model.conversation.message import ChatMessage
+from autocoding_agent.model.runtime.activity import RuntimeActivity
+from autocoding_agent.model.runtime.result import RuntimeResult
+from autocoding_agent.model.runtime.turn import AgentMode, RuntimeTurn
+from autocoding_agent.model.task.state import TaskState
 from autocoding_agent.ports.runtime import AgentRuntime
+from autocoding_agent.services.model_runtime.invocation import invoke_model
 
 
 @dataclass(frozen=True)
@@ -65,13 +63,7 @@ class StateHandler:
             additional_dirs=list(context.additional_dirs),
             attachment_paths=list(context.attachment_paths),
         )
-        observed = getattr(self.runtime, "run_observed", None)
-        if (
-            callable(observed)
-            and context.run_id is not None
-            and context.runtime_event_sink is not None
-        ):
-            result = observed(turn, context.run_id, context.runtime_event_sink)
-        else:
-            result = self.runtime.run(turn)
+        result = invoke_model(
+            self.runtime, turn, run_id=context.run_id, event_sink=context.runtime_event_sink,
+        )
         return HandlerResult(runtime=result, turn=turn)

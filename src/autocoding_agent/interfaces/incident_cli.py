@@ -9,6 +9,7 @@ from typing import Annotated
 
 import typer
 
+from autocoding_agent.adapters.execution_scheduler import TaskAlreadyRunning
 from autocoding_agent.adapters.sqlite_database import SQLiteDatabaseReader
 from autocoding_agent.core.recovery.models import RecoveryAction
 from autocoding_agent.incident.application import build_incident_application
@@ -16,7 +17,7 @@ from autocoding_agent.incident.models import IncidentOutcome
 
 app = typer.Typer(
     name="autocoding-incident",
-    help="Locate an affected page and diagnose an incident with read-only data.",
+    help="Investigate an incident using read-only code and data evidence.",
     no_args_is_help=True,
 )
 
@@ -66,6 +67,9 @@ def resume(
         RecoveryAction,
         typer.Option("--action", "-a", help="read_only_inspect, replan, or cancel."),
     ] = RecoveryAction.READ_ONLY_INSPECT,
+    message: Annotated[
+        str, typer.Option("--message", "-m", help="Additional evidence for this investigation.")
+    ] = "",
     database: Annotated[
         Path | None,
         typer.Option("--database", "-d", help="Read-only SQLite database path."),
@@ -75,10 +79,30 @@ def resume(
 
     _invoke(
         lambda: build_incident_application(sqlite_path=database).resume(
-            session_id,
-            action,
+            session_id, action, message=message,
         )
     )
+
+
+@app.command("finish-trace")
+def finish_trace(
+    session_id: Annotated[str, typer.Option("--session-id", "-s")],
+    expected_cycle: Annotated[
+        int | None, typer.Option("--expected-cycle", min=1, help="Cycle number returned by show.")
+    ] = None,
+) -> None:
+    """End upstream tracing and generate a solution for the confirmed direct cause."""
+
+    def finish() -> IncidentOutcome:
+        application = build_incident_application()
+        try:
+            return application.finish_trace(session_id, expected_cycle=expected_cycle)
+        except TaskAlreadyRunning:
+            application.request_finish_trace(session_id, expected_cycle=expected_cycle)
+            typer.echo("已记录结束追查请求，当前调查步骤完成后将生成方案。", err=True)
+            return application.outcome(session_id)
+
+    _invoke(finish)
 
 
 @app.command()
