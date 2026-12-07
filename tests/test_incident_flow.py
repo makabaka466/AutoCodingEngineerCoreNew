@@ -546,7 +546,12 @@ def test_incident_flow_locates_page_queries_data_and_diagnoses(tmp_path: Path) -
     assert len(runtime.turns) == 2
     assert runtime.turns[0].runtime_session_id is None
     assert runtime.turns[1].runtime_session_id is None
+    assert runtime.turns[1].new_session_id is not None
+    assert runtime.turns[1].new_session_id != runtime.turns[0].new_session_id
     assert "<restarted_session_brief>" in runtime.turns[1].user_message
+    assert "order_status" in runtime.turns[1].user_message
+    assert "prior_queries" in runtime.turns[1].user_message
+    assert runtime.turns[1].user_message.count("<restarted_session_brief>") == 1
     assert "full catalog is intentionally omitted" in runtime.turns[0].system_prompt
     assert "orders(id INTEGER, status TEXT)" not in runtime.turns[0].system_prompt
     assert len(runtime.turns[0].system_prompt) < 16_000
@@ -861,6 +866,8 @@ def test_completed_follow_up_escalates_without_losing_verified_page(
     assert runtime.turns[1].tools == []
     assert runtime.turns[1].runtime_session_id is None
     assert runtime.turns[2].runtime_session_id is None
+    assert runtime.turns[2].new_session_id is not None
+    assert runtime.turns[2].new_session_id != runtime.turns[0].new_session_id
     assert "<previous_cycle_summary>" in runtime.turns[2].user_message
     assert runtime.turns[2].tools == ["Read", "Glob", "Grep"]
     assert second.page == _page()
@@ -1034,6 +1041,14 @@ def test_page_lookup_budget_does_not_consume_business_query_budget(
         IncidentQueryStage.PAGE_LOOKUP.value,
         IncidentQueryStage.BUSINESS_DATA.value,
     ]
+    # 每轮查询回灌后都换新会话；每次换会话都带一份有界 brief。
+    assert all(runtime.turns[index].new_session_id is not None for index in (1, 2, 3))
+    assert runtime.turns[0].new_session_id != runtime.turns[1].new_session_id
+    assert runtime.turns[1].new_session_id != runtime.turns[2].new_session_id
+    assert all(
+        "<restarted_session_brief>" in runtime.turns[index].user_message
+        for index in (1, 2, 3)
+    )
 
 
 def test_incident_flow_restores_verified_page_when_model_omits_it(
@@ -1147,7 +1162,7 @@ def test_incident_flow_retries_one_correctable_source_search_policy_block(
 
     assert outcome.status == IncidentStatus.COMPLETED
     assert len(runtime.turns) == 2
-    assert runtime.turns[1].runtime_session_id == outcome.session_id
+    assert runtime.turns[1].runtime_session_id == runtime.turns[0].new_session_id
     assert "use a distinctive clue plus head_limit" in runtime.turns[1].user_message
     saved = store.load(outcome.session_id)
     repair_events = [
@@ -1719,3 +1734,56 @@ def test_query_result_prompt_asks_for_the_answer_before_another_query(tmp_path: 
 
     assert outcome.status == IncidentStatus.COMPLETED
     assert "answer the user's original question" in runtime.turns[1].user_message
+
+
+def test_incident_query_round_keeps_session_when_image_evidence_exists(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace-image-query"
+    workspace.mkdir()
+    attachment_dir = tmp_path / "attachments" / "isolated-image-query"
+    attachment_dir.mkdir(parents=True)
+    image = attachment_dir / "incident-screenshot.png"
+    image.write_bytes(b"validated-image")
+    attachment = MessageAttachment(
+        path=str(image),
+        name=image.name,
+        media_type="image/png",
+        size_bytes=image.stat().st_size,
+    )
+    query = DataQuery(
+        name="order_status",
+        purpose="Check the order shown in the screenshot.",
+        sql="SELECT id, status FROM orders WHERE id = :id",
+        parameters={"id": 42},
+    )
+    runtime = ScriptedStructuredRuntime(
+        [
+            IncidentDecision(
+                status=IncidentStatus.QUERY_REQUIRED,
+                message="Checking the order visible in the screenshot.",
+                page=_page(),
+                query_stage=IncidentQueryStage.BUSINESS_DATA,
+                queries=[query],
+            ),
+            IncidentDecision(
+                status=IncidentStatus.COMPLETED,
+                message="The screenshot matches the stale row.",
+                page=_page(),
+                diagnosis="The visible status matches the queried row.",
+            ),
+        ]
+    )
+    store = JsonIncidentStore(tmp_path / "state-image-query")
+    engine = IncidentEngine(runtime, store, FakeDatabase())
+
+    outcome = engine.start(
+        workspace,
+        "The screenshot shows a stale order status.",
+        attachments=[attachment],
+    )
+
+    assert outcome.status == IncidentStatus.COMPLETED
+    assert runtime.turns[1].runtime_session_id == outcome.session_id
+    assert runtime.turns[1].new_session_id is None
+    assert "<restarted_session_brief>" not in runtime.turns[1].user_message

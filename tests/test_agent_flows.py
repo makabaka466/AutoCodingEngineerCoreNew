@@ -495,6 +495,8 @@ def test_approval_resumes_in_exact_authorized_mode(
     assert runtime.turns[0].capability_dir is not None
     assert runtime.turns[1].capability_dir is None
     assert runtime.turns[1].runtime_session_id is None
+    assert runtime.turns[1].new_session_id is not None
+    assert runtime.turns[1].new_session_id != runtime.turns[0].new_session_id
     assert "approved" in runtime.turns[1].user_message.lower()
     assert completed.approval is None
 
@@ -762,19 +764,24 @@ def test_duplicate_approval_command_id_does_not_repeat_runtime(tmp_path: Path) -
 
 def test_first_turn_failure_preserves_preallocated_runtime_session(tmp_path: Path) -> None:
     class FailingRuntime:
+        turn: RuntimeTurn | None = None
+
         def run(self, turn: RuntimeTurn) -> RuntimeResult:
             assert turn.runtime_session_id is None
+            self.turn = turn
             raise RuntimeError("provider unavailable")
 
     workspace = tmp_path / "repo"
     workspace.mkdir()
-    app = build_application(settings=_settings(tmp_path / "state"), runtime=FailingRuntime())
+    runtime = FailingRuntime()
+    app = build_application(settings=_settings(tmp_path / "state"), runtime=runtime)
 
     outcome = app.start(workspace, "Inspect the failure.")
     session = app.get_session(outcome.session_id)
 
     assert outcome.status == AgentStatus.FAILED
-    assert session.runtime_session_id == session.id
+    assert runtime.turn is not None and runtime.turn.new_session_id is not None
+    assert session.runtime_session_id == runtime.turn.new_session_id
 
 
 def test_development_inspect_retries_one_correctable_source_search_block(

@@ -781,7 +781,7 @@ class ClaudeCodeRuntime:
         if turn.runtime_session_id:
             command.extend(["--resume", turn.runtime_session_id])
         else:
-            command.extend(["--session-id", turn.session_id])
+            command.extend(["--session-id", turn.new_session_id or turn.session_id])
         return command
 
     @contextmanager

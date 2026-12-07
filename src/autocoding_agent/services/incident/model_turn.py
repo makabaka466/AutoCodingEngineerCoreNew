@@ -71,7 +71,7 @@ class IncidentModelTurns:
             else None
         )
         if previous_runtime_session_id is None:
-            session.runtime_session_id = session.id
+            session.runtime_session_id = run.id
             self.sessions.save(session)
         # 新命令首轮始终保留完整规则。仅当前轮次页面已绑定、业务查询成功后省略定位细节。
         prompt_profile = "full"
@@ -92,6 +92,7 @@ class IncidentModelTurns:
         turn = RuntimeTurn(
             session_id=session.id,
             runtime_session_id=previous_runtime_session_id,
+            new_session_id=run.id if previous_runtime_session_id is None else None,
             workspace=session.workspace,
             user_message=user_message,
             history=session.messages[:-1],

@@ -12,6 +12,16 @@ _MAX_PRIOR_SAMPLES = 2
 _MAX_SAMPLE_ROWS = 5
 
 
+def session_has_image_evidence(session: IncidentSession) -> bool:
+    """Images only reach the model once; keep the original session when they still matter."""
+
+    return any(
+        attachment.kind == "image"
+        for message in session.messages
+        for attachment in message.attachments
+    )
+
+
 def incident_round_brief(session: IncidentSession, *, reason: str) -> str:
     """Rehydrate a fresh session after a query round without replaying tool history."""
 

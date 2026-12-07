@@ -27,6 +27,10 @@ class AgentUsage(BaseModel):
 class RuntimeTurn(BaseModel):
     session_id: str
     runtime_session_id: str | None = None
+    new_session_id: str | None = Field(
+        default=None,
+        description="不恢复旧会话时使用的新的 Runtime session ID；为空则沿用 session_id。",
+    )
     workspace: str
     user_message: str
     history: list[ChatMessage] = Field(default_factory=list)

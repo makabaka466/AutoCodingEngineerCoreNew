@@ -376,8 +376,15 @@ class AgentEngine:
         session.pending_approval = None
         mode = AgentMode.IMPLEMENT if approval.scope == ApprovalScope.MODIFY else AgentMode.VERIFY
         # 写/验证阶段不复用 inspect 的完整工具历史。审批 JSON 与当前任务理解已包含
-        # 目标和约束；新会话避免旧读取结果在每次调用中重复计费。
-        session.runtime_session_id = None
+        # 目标和约束；新会话避免旧读取结果在每次调用中重复计费。含截图时保留原会话，
+        # 避免新会话丢失视觉证据。
+        has_images = any(
+            attachment.kind == "image"
+            for message in session.messages
+            for attachment in message.attachments
+        )
+        if not has_images:
+            session.runtime_session_id = None
         message = (
             f"The user approved the requested {approval.scope.value} scope for this task. "
             "Continue from the reviewed proposal and the current repository state. Execute only "
@@ -774,16 +781,17 @@ class AgentEngine:
                         + "\n请点击继续任务，先只读核对并重新审阅方案。"
                     ))
             existing_runtime_session_id = session.runtime_session_id
-            if existing_runtime_session_id is None:
-                # 启动前先保存预分配的 Claude 会话 ID，避免超时后把可能产生副作用的首轮
-                # 错误地当成新会话再次执行。
-                session.runtime_session_id = session.id
-                self.sessions.save(session)
             run = self.runtime_lifecycle.start(
                 session,
                 mode=mode.value,
                 command_id=command.id,
             )
+            new_session_id = None
+            if existing_runtime_session_id is None:
+                # 启动前先保存预分配的 Claude 会话 ID，避免超时后把可能产生副作用的首轮
+                # 错误地当成新会话再次执行。写/验证阶段不复用 inspect 的旧会话。
+                new_session_id = run.id
+                session.runtime_session_id = new_session_id
             self.sessions.save(session)
             emit_progress(
                 progress_sink,
@@ -818,6 +826,7 @@ class AgentEngine:
                         ),
                         capability_dir=readable_capability_dir,
                         additional_dirs=attachment_dirs, attachment_paths=image_paths,
+                        new_session_id=new_session_id,
                         run_id=run.id,
                         runtime_event_sink=lambda activity, active_run=run: (
                             self.runtime_lifecycle.record_activity(

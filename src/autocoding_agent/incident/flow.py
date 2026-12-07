@@ -97,7 +97,10 @@ from autocoding_agent.services.incident.report import (
     format_incident_summary,
     incident_query_evidence,
 )
-from autocoding_agent.services.incident.session_brief import incident_round_brief
+from autocoding_agent.services.incident.session_brief import (
+    incident_round_brief,
+    session_has_image_evidence,
+)
 from autocoding_agent.services.incident.tracing import (
     MAX_TRACE_MODEL_FOLLOWUPS,
     MAX_WRITE_REPAIR_ROUNDS,
@@ -841,8 +844,9 @@ class IncidentEngine:
                             user_message=user_message, command_id=command.id,
                             run=run, usage=usage, lifecycle=self.runtime_lifecycle,
                         )
-                        if previous_context:
+                        if previous_context and not session_has_image_evidence(session):
                             # 新周期不复用上一轮完整工具历史；用完成摘要重建上下文。
+                            # 含截图的会话保留原 session，避免新会话丢失视觉证据。
                             pending_message = (
                                 "<previous_cycle_summary>\n" + previous_context
                                 + "\n</previous_cycle_summary>\n\n" + pending_message
@@ -1424,10 +1428,12 @@ class IncidentEngine:
                 return self._fail(session, str(exc), command)
             # 查询结果已经回灌到 pending_message；下一轮换新会话，避免把本周期
             # 之前的完整工具历史再次读入。brief 保留入口、trace、查询元数据和样本。
-            session.runtime_session_id = None
-            pending_message = incident_round_brief(
-                session, reason="query round completed",
-            ) + pending_message
+            # 含截图的会话保留原 session，避免新会话丢失视觉证据。
+            if not session_has_image_evidence(session):
+                session.runtime_session_id = None
+                pending_message = incident_round_brief(
+                    session, reason="query round completed",
+                ) + pending_message
 
     def _transition_for_decision(
         self,

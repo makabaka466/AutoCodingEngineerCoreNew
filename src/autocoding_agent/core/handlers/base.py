@@ -28,6 +28,7 @@ class HandlerContext:
     run_id: str | None = None
     runtime_event_sink: Callable[[RuntimeActivity], None] | None = None
     attachment_paths: tuple[str, ...] = ()
+    new_session_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ class StateHandler:
         turn = RuntimeTurn(
             session_id=context.session_id,
             runtime_session_id=context.runtime_session_id,
+            new_session_id=context.new_session_id,
             workspace=context.workspace,
             user_message=context.user_message,
             history=list(context.history),

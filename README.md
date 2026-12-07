@@ -227,6 +227,14 @@ cd D:\learning\project\AutoCodingEngineerCoreNew
 D:\python\python.exe -m pip install -e ".[dev,ui]"
 ```
 
+### 运行预算与会话边界
+
+每次模型运行默认最多 60 次调用、累计 150k 字符工具输出；达到任一上限会保存进展并暂停，
+可点击继续，不会把本轮工作丢弃。开发审批后的 implement/verify、异常查询轮次以及异常完成后的
+重新调查会启动新的 Claude 会话，用任务理解、已批准方案或查询证据 brief 接续，避免旧工具历史
+在每次调用中重复计入上下文。可用 `AUTO_CODING_AGENT_MAX_MODEL_CALLS_PER_RUN` 和
+`AUTO_CODING_AGENT_MAX_TOOL_OUTPUT_CHARS_PER_RUN` 调整。
+
 随后直接双击 `start.cmd`。客户端会先搜索并运行真实 `claude.exe --version`：如果 Claude Code、
 API 地址、模型名或 API Key 任一项未就绪，会先显示“系统配置”。同一个窗口包含“模型与
 Claude Code”“Embedding”“SQL Server”“项目维护”“MD 能力配置”五个页签：模型页支持自动检测
