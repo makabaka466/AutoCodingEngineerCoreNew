@@ -545,7 +545,8 @@ def test_incident_flow_locates_page_queries_data_and_diagnoses(tmp_path: Path) -
     assert database.describe_calls == 0
     assert len(runtime.turns) == 2
     assert runtime.turns[0].runtime_session_id is None
-    assert runtime.turns[1].runtime_session_id == outcome.session_id
+    assert runtime.turns[1].runtime_session_id is None
+    assert "<restarted_session_brief>" in runtime.turns[1].user_message
     assert "full catalog is intentionally omitted" in runtime.turns[0].system_prompt
     assert "orders(id INTEGER, status TEXT)" not in runtime.turns[0].system_prompt
     assert len(runtime.turns[0].system_prompt) < 16_000
@@ -859,7 +860,8 @@ def test_completed_follow_up_escalates_without_losing_verified_page(
     assert len(runtime.turns) == 3
     assert runtime.turns[1].tools == []
     assert runtime.turns[1].runtime_session_id is None
-    assert runtime.turns[2].runtime_session_id == first.session_id
+    assert runtime.turns[2].runtime_session_id is None
+    assert "<previous_cycle_summary>" in runtime.turns[2].user_message
     assert runtime.turns[2].tools == ["Read", "Glob", "Grep"]
     assert second.page == _page()
     routed = [

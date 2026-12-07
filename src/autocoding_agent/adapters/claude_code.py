@@ -77,6 +77,22 @@ class ClaudeCodeModelCallBudgetError(ClaudeCodeError, RuntimePolicyBlockedError)
         )
 
 
+class ClaudeCodeToolOutputBudgetError(ClaudeCodeError, RuntimePolicyBlockedError):
+    """A run reached the host's cumulative tool-output budget."""
+
+    def __init__(self, limit: int) -> None:
+        RuntimePolicyBlockedError.__init__(
+            self,
+            f"本轮工具输出已达 {limit:,} 字符上限，已保存当前进展。"
+            "可点击继续任务，先核对已有证据；继续时请用 Grep 定位后只读目标区间，"
+            "避免整文件或重复读取。",
+            policy="tool_output_budget",
+            operation="Read",
+            reason=f"tool output exceeded {limit} chars",
+            retryable=False,
+        )
+
+
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 PopenFactory = Callable[..., subprocess.Popen[str]]
 StructuredOutputT = TypeVar("StructuredOutputT", bound=BaseModel)
@@ -313,6 +329,7 @@ class ClaudeCodeRuntime:
         result_envelope: dict[str, Any] | None = None
         tool_context: dict[str, tuple[str, dict[str, Any]]] = {}
         model_calls = 0
+        tool_output_chars = 0
         search_guard = BoundedSearchGuard(
             turn.workspace,
             [item for item in [turn.capability_dir, *turn.additional_dirs] if item],
@@ -391,6 +408,33 @@ class ClaudeCodeRuntime:
                         )
                         self._terminate_process(process)
                         raise ClaudeCodeModelCallBudgetError(limit)
+                if envelope.get("type") == "user":
+                    tool_output_chars += _tool_result_chars(envelope)
+                    limit = self.settings.agent_max_tool_output_chars_per_run
+                    if tool_output_chars > limit:
+                        event_sink(
+                            RuntimeActivity(
+                                run_id=run_id,
+                                kind=RuntimeEventKind.POLICY_BLOCKED,
+                                summary=f"工具输出已达 {limit:,} 字符上限，已保存进展。",
+                                tool_name="Read",
+                                data={
+                                    "tool_output_chars": tool_output_chars,
+                                    "tool_output_limit": limit,
+                                    "budget_exhausted": True,
+                                },
+                            )
+                        )
+                        logger.warning(
+                            "tool_output_budget_blocked session_id=%s run_id=%s "
+                            "tool_output_chars=%d limit=%d",
+                            turn.session_id,
+                            run_id,
+                            tool_output_chars,
+                            limit,
+                        )
+                        self._terminate_process(process)
+                        raise ClaudeCodeToolOutputBudgetError(limit)
                 # 同一消息的工具逐个审计，后一个被拦截时也保留前一个的记录。
                 message = envelope.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
@@ -460,7 +504,7 @@ class ClaudeCodeRuntime:
             logger.info(
                 "observed_turn_completed session_id=%s run_id=%s runtime_session_id=%s "
                 "elapsed_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d "
-                "cost_usd=%s turns=%s model_calls=%d",
+                "cost_usd=%s turns=%s model_calls=%d tool_output_chars=%d",
                 turn.session_id,
                 run_id,
                 result.runtime_session_id,
@@ -471,6 +515,7 @@ class ClaudeCodeRuntime:
                 result.usage.cost_usd,
                 result.usage.turns,
                 model_calls,
+                tool_output_chars,
             )
             return result
         finally:
@@ -1008,6 +1053,29 @@ def _stream_activities(
                 )
             )
     return activities
+
+
+def _tool_result_chars(envelope: dict[str, Any]) -> int:
+    """Count text returned to the model so the host can bound cumulative context growth."""
+
+    message = envelope.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return 0
+    total = 0
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            continue
+        value = block.get("content")
+        if isinstance(value, str):
+            total += len(value)
+        elif isinstance(value, list):
+            total += sum(
+                len(item.get("text", ""))
+                for item in value
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            )
+    return total
 
 
 def _search_policy_violation(

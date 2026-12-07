@@ -777,3 +777,35 @@ def test_observed_runtime_pauses_at_model_call_budget(tmp_path: Path) -> None:
     assert activities[-1].kind == RuntimeEventKind.POLICY_BLOCKED
     assert activities[-1].data["model_calls"] == 11
     assert activities[-1].data["model_call_limit"] == 10
+
+
+def test_observed_runtime_pauses_at_tool_output_budget(tmp_path: Path) -> None:
+    stream = {
+        "type": "user",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "read-1",
+                    "content": "x" * 11_000,
+                }
+            ]
+        },
+    }
+    script = f"import time\nprint({json.dumps(json.dumps(stream))}, flush=True)\ntime.sleep(30)"
+
+    def popen_factory(command: list[str], **kwargs: object) -> subprocess.Popen[str]:
+        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+    settings = _settings(tmp_path, agent_max_tool_output_chars_per_run=10_000)
+    runtime = ClaudeCodeRuntime(settings, popen_factory=popen_factory)
+    activities = []
+
+    with pytest.raises(RuntimePolicyBlockedError) as caught:
+        runtime.run_observed(_turn(tmp_path), "tool-output-budget-run", activities.append)
+
+    assert caught.value.policy == "tool_output_budget"
+    assert "10,000 字符上限" in str(caught.value)
+    assert activities[-1].kind == RuntimeEventKind.POLICY_BLOCKED
+    assert activities[-1].data["tool_output_chars"] == 11_000
+    assert activities[-1].data["tool_output_limit"] == 10_000

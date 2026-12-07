@@ -97,6 +97,12 @@ class Settings(BaseSettings):
         le=500,
         description="单次运行允许的模型调用上限；达到后保存进展并暂停。",
     )
+    agent_max_tool_output_chars_per_run: int = Field(
+        default=150_000,
+        ge=10_000,
+        le=1_000_000,
+        description="单次运行累计工具输出字符上限；达到后保存进展并暂停。",
+    )
     compact_phase_prompts: bool = Field(
         default=True,
         description="按已授权阶段筛选提示词；关闭可回退到完整规则，权限和证据校验不变。",

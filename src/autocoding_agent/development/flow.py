@@ -838,7 +838,9 @@ class AgentEngine:
                 # 写入/验证恢复，或者普通只读调查失败。
                 budget_exhausted = (
                     isinstance(exc, RuntimePolicyBlockedError)
-                    and exc.policy in {"source_search_budget", "model_call_budget"}
+                    and exc.policy in {
+                        "source_search_budget", "model_call_budget", "tool_output_budget",
+                    }
                 )
                 run_status = (
                     RunStatus.INTERRUPTED

@@ -97,6 +97,7 @@ from autocoding_agent.services.incident.report import (
     format_incident_summary,
     incident_query_evidence,
 )
+from autocoding_agent.services.incident.session_brief import incident_round_brief
 from autocoding_agent.services.incident.tracing import (
     MAX_TRACE_MODEL_FOLLOWUPS,
     MAX_WRITE_REPAIR_ROUNDS,
@@ -831,6 +832,7 @@ class IncidentEngine:
                         command.id,
                         progress_sink,
                     )
+                    previous_context = continuation_context
                     reason = reinvestigation_reason(continuation_context, route)
                     continuation_context = None
                     if reason is not None:
@@ -839,6 +841,13 @@ class IncidentEngine:
                             user_message=user_message, command_id=command.id,
                             run=run, usage=usage, lifecycle=self.runtime_lifecycle,
                         )
+                        if previous_context:
+                            # 新周期不复用上一轮完整工具历史；用完成摘要重建上下文。
+                            pending_message = (
+                                "<previous_cycle_summary>\n" + previous_context
+                                + "\n</previous_cycle_summary>\n\n" + pending_message
+                            )
+                            session.runtime_session_id = None
                         knowledge_context = self._retrieve_knowledge(
                             session,
                             user_message,
@@ -920,7 +929,7 @@ class IncidentEngine:
             except RuntimePolicyBlockedError as exc:
                 # 第 4 步：源码搜索范围过大时，最多自动进行一次有界纠正。
                 budget_exhausted = exc.policy in {
-                    "source_search_budget", "model_call_budget",
+                    "source_search_budget", "model_call_budget", "tool_output_budget",
                 }
                 self.runtime_lifecycle.finish(
                     session,
@@ -934,7 +943,7 @@ class IncidentEngine:
                         session, command, budget=True,
                         message=(
                             str(exc)
-                            if exc.policy == "model_call_budget"
+                            if exc.policy in {"model_call_budget", "tool_output_budget"}
                             else "本轮源码调查预算已用完，已保存读取和搜索记录。"
                                  "继续时无需重复提供页面路径。"
                         ),
@@ -1413,6 +1422,12 @@ class IncidentEngine:
                 return self._pause_at_boundary(session, command)
             except QueryStageError as exc:
                 return self._fail(session, str(exc), command)
+            # 查询结果已经回灌到 pending_message；下一轮换新会话，避免把本周期
+            # 之前的完整工具历史再次读入。brief 保留入口、trace、查询元数据和样本。
+            session.runtime_session_id = None
+            pending_message = incident_round_brief(
+                session, reason="query round completed",
+            ) + pending_message
 
     def _transition_for_decision(
         self,
