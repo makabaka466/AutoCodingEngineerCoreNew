@@ -375,11 +375,15 @@ class AgentEngine:
         session.pending_approval_snapshot = None
         session.pending_approval = None
         mode = AgentMode.IMPLEMENT if approval.scope == ApprovalScope.MODIFY else AgentMode.VERIFY
+        # 写/验证阶段不复用 inspect 的完整工具历史。审批 JSON 与当前任务理解已包含
+        # 目标和约束；新会话避免旧读取结果在每次调用中重复计费。
+        session.runtime_session_id = None
         message = (
             f"The user approved the requested {approval.scope.value} scope for this task. "
-            "Continue from the existing investigation and execute only the exact proposal and "
-            "actions the user reviewed. If additional files or incompatible API/method changes "
-            "are needed, stop and propose them for review. Do not execute data repair SQL.\n"
+            "Continue from the reviewed proposal and the current repository state. Execute only "
+            "the exact proposal and actions the user reviewed. If additional files or "
+            "incompatible API/method changes are needed, stop and propose them for review. "
+            "Do not execute data repair SQL.\n"
             + approval.model_dump_json(exclude_none=True)
         )
         return self._run_command(session, message, mode, command, progress_sink)
@@ -834,7 +838,7 @@ class AgentEngine:
                 # 写入/验证恢复，或者普通只读调查失败。
                 budget_exhausted = (
                     isinstance(exc, RuntimePolicyBlockedError)
-                    and exc.policy == "source_search_budget"
+                    and exc.policy in {"source_search_budget", "model_call_budget"}
                 )
                 run_status = (
                     RunStatus.INTERRUPTED
@@ -851,6 +855,7 @@ class AgentEngine:
                 self.sessions.save(session)
                 if budget_exhausted and mode == AgentMode.INSPECT:
                     # 不自动开新轮绕过总预算；继续入口会核对已保存的证据及文件指纹。
+                    # 写阶段可能已产生文件变更，仍交给下面的恢复路径处理。
                     return self._pause_at_boundary(session, command, message=str(exc))
                 if (
                     isinstance(exc, RuntimePolicyBlockedError)

@@ -494,7 +494,7 @@ def test_approval_resumes_in_exact_authorized_mode(
     assert required_tool in runtime.turns[1].tools
     assert runtime.turns[0].capability_dir is not None
     assert runtime.turns[1].capability_dir is None
-    assert runtime.turns[1].runtime_session_id == "runtime-1"
+    assert runtime.turns[1].runtime_session_id is None
     assert "approved" in runtime.turns[1].user_message.lower()
     assert completed.approval is None
 

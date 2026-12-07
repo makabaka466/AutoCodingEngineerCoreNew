@@ -751,3 +751,29 @@ def test_failed_observed_turn_still_logs_timing_without_a_fake_first_response(
     assert metrics["first_feedback_ms"] is None
     assert metrics["result_ms"] is not None
     assert metrics["tool_calls"] == 0
+
+
+def test_observed_runtime_pauses_at_model_call_budget(tmp_path: Path) -> None:
+    stream = [
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": f"step {i}"}]}}
+        for i in range(11)
+    ]
+    script = "import sys, time\n" + "\n".join(
+        f"print({json.dumps(json.dumps(item))}, flush=True)" for item in stream
+    ) + "\ntime.sleep(30)"
+
+    def popen_factory(command: list[str], **kwargs: object) -> subprocess.Popen[str]:
+        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+    settings = _settings(tmp_path, agent_max_model_calls_per_run=10)
+    runtime = ClaudeCodeRuntime(settings, popen_factory=popen_factory)
+    activities = []
+
+    with pytest.raises(RuntimePolicyBlockedError) as caught:
+        runtime.run_observed(_turn(tmp_path), "model-budget-run", activities.append)
+
+    assert caught.value.policy == "model_call_budget"
+    assert "10 次上限" in str(caught.value)
+    assert activities[-1].kind == RuntimeEventKind.POLICY_BLOCKED
+    assert activities[-1].data["model_calls"] == 11
+    assert activities[-1].data["model_call_limit"] == 10

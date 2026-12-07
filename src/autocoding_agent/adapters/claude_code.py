@@ -62,6 +62,21 @@ class ClaudeCodeSearchPolicyError(ClaudeCodeError, RuntimePolicyBlockedError):
         )
 
 
+class ClaudeCodeModelCallBudgetError(ClaudeCodeError, RuntimePolicyBlockedError):
+    """A run reached the host's model-call budget before the agent stopped."""
+
+    def __init__(self, limit: int) -> None:
+        RuntimePolicyBlockedError.__init__(
+            self,
+            f"本轮模型调用已达 {limit} 次上限，已保存当前进展。"
+            "可点击继续任务，先核对已有证据，再处理未解决的问题；无需重复提供上下文。",
+            policy="model_call_budget",
+            operation="model",
+            reason=f"model calls exceeded {limit}",
+            retryable=False,
+        )
+
+
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 PopenFactory = Callable[..., subprocess.Popen[str]]
 StructuredOutputT = TypeVar("StructuredOutputT", bound=BaseModel)
@@ -297,6 +312,7 @@ class ClaudeCodeRuntime:
         stdout_done = False
         result_envelope: dict[str, Any] | None = None
         tool_context: dict[str, tuple[str, dict[str, Any]]] = {}
+        model_calls = 0
         search_guard = BoundedSearchGuard(
             turn.workspace,
             [item for item in [turn.capability_dir, *turn.additional_dirs] if item],
@@ -348,6 +364,33 @@ class ClaudeCodeRuntime:
                 if envelope.get("type") == "result":
                     result_envelope = envelope
                     timing.result_ms = timing.elapsed(time.monotonic())
+                if envelope.get("type") == "assistant":
+                    model_calls += 1
+                    limit = self.settings.agent_max_model_calls_per_run
+                    if model_calls > limit:
+                        event_sink(
+                            RuntimeActivity(
+                                run_id=run_id,
+                                kind=RuntimeEventKind.POLICY_BLOCKED,
+                                summary=f"模型调用已达 {limit} 次上限，已保存进展。",
+                                tool_name="model",
+                                data={
+                                    "model_calls": model_calls,
+                                    "model_call_limit": limit,
+                                    "budget_exhausted": True,
+                                },
+                            )
+                        )
+                        logger.warning(
+                            "model_call_budget_blocked session_id=%s run_id=%s "
+                            "model_calls=%d limit=%d",
+                            turn.session_id,
+                            run_id,
+                            model_calls,
+                            limit,
+                        )
+                        self._terminate_process(process)
+                        raise ClaudeCodeModelCallBudgetError(limit)
                 # 同一消息的工具逐个审计，后一个被拦截时也保留前一个的记录。
                 message = envelope.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
@@ -416,11 +459,18 @@ class ClaudeCodeRuntime:
             timing_status = "completed"
             logger.info(
                 "observed_turn_completed session_id=%s run_id=%s runtime_session_id=%s "
-                "elapsed_ms=%d",
+                "elapsed_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d "
+                "cost_usd=%s turns=%s model_calls=%d",
                 turn.session_id,
                 run_id,
                 result.runtime_session_id,
                 _elapsed_ms(started_at),
+                result.usage.input_tokens,
+                result.usage.output_tokens,
+                result.usage.cache_read_tokens,
+                result.usage.cost_usd,
+                result.usage.turns,
+                model_calls,
             )
             return result
         finally:
@@ -605,13 +655,16 @@ class ClaudeCodeRuntime:
         )
         logger.info(
             "turn_completed session_id=%s runtime_session_id=%s status=%s elapsed_ms=%d "
-            "input_tokens=%d output_tokens=%d",
+            "input_tokens=%d output_tokens=%d cache_read_tokens=%d cost_usd=%s turns=%s",
             turn.session_id,
             runtime_session_id,
             getattr(output, "status", "unknown"),
             _elapsed_ms(started_at),
             usage.input_tokens,
             usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cost_usd,
+            usage.turns,
         )
         return StructuredRuntimeResult(
             output=output,

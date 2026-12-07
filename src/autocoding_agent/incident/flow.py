@@ -919,7 +919,9 @@ class IncidentEngine:
                     writer_check = True
             except RuntimePolicyBlockedError as exc:
                 # 第 4 步：源码搜索范围过大时，最多自动进行一次有界纠正。
-                budget_exhausted = exc.policy == "source_search_budget"
+                budget_exhausted = exc.policy in {
+                    "source_search_budget", "model_call_budget",
+                }
                 self.runtime_lifecycle.finish(
                     session,
                     run,
@@ -930,7 +932,12 @@ class IncidentEngine:
                 if budget_exhausted:
                     return self._pause_at_boundary(
                         session, command, budget=True,
-                        message="本轮源码调查预算已用完，已保存读取和搜索记录。继续时无需重复提供页面路径。",
+                        message=(
+                            str(exc)
+                            if exc.policy == "model_call_budget"
+                            else "本轮源码调查预算已用完，已保存读取和搜索记录。"
+                                 "继续时无需重复提供页面路径。"
+                        ),
                     )
                 if (
                     not exc.retryable
