@@ -1,5 +1,6 @@
 """Oracle 适配器与命名数据源的离线行为测试，不连接业务数据库。"""
 
+import os
 from types import SimpleNamespace
 
 import oracledb
@@ -348,3 +349,27 @@ def test_oracle_evidence_round_trip_in_both_workflows(catalog, tmp_path, monkeyp
     assert len(runtime.turns) == 2
     assert session.query_observations[0].source.database_type == "oracle"
     assert session.query_observations[0].source.datasource_id == "ds-oracle"
+
+
+def test_thick_client_environment_aligns_full_oracle_home(tmp_path, monkeypatch):
+    home = tmp_path / "oracle-home"
+    (home / "bin").mkdir(parents=True)
+    (home / "oracore").mkdir()
+    monkeypatch.setenv("ORACLE_HOME", r"C:\wrong-client")
+    monkeypatch.setenv("PATH", r"C:\Windows")
+
+    adapter._prepare_oracle_client_environment(str(home / "bin"))
+
+    assert os.environ["ORACLE_HOME"] == str(home)
+    assert os.environ["PATH"].startswith(str(home / "bin"))
+
+
+def test_thick_client_environment_accepts_instant_client_layout(tmp_path, monkeypatch):
+    client = tmp_path / "instantclient"
+    client.mkdir()
+    (client / "oracore").mkdir()
+    monkeypatch.setenv("ORACLE_HOME", r"C:\wrong-client")
+
+    adapter._prepare_oracle_client_environment(str(client))
+
+    assert os.environ["ORACLE_HOME"] == str(client)

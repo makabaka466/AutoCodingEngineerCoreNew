@@ -10,6 +10,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
+from autocoding_agent.adapters.sqlserver_database import sqlserver_driver_family
 from autocoding_agent.datasource_models import DataSourceDefinition
 from autocoding_agent.datasources import DataSourceService
 from autocoding_agent.embedding_setup import (
@@ -381,7 +382,7 @@ class SystemSettingsDialog:
         self._field_label(tab, "数据库", 2)
         self.db_name_entry = self._entry(tab, self.db_name_var)
         self.db_name_entry.grid(row=3, column=0, sticky="ew", padx=26, ipady=5)
-        self._field_label(tab, "ODBC 驱动", 4)
+        self._field_label(tab, "ODBC 驱动（老库选 SQL Native Client / SQL Server）", 4)
         self.db_driver_combo = ttk.Combobox(
             tab,
             textvariable=self.db_driver_var,
@@ -390,6 +391,7 @@ class SystemSettingsDialog:
             font=("Microsoft YaHei UI", 9),
         )
         self.db_driver_combo.grid(row=5, column=0, sticky="ew", padx=26, ipady=4)
+        self.db_driver_combo.bind("<<ComboboxSelected>>", self._on_database_driver_changed)
 
         auth_row = tk.Frame(tab, bg=CARD)
         auth_row.grid(row=6, column=0, sticky="w", padx=26, pady=(6, 2))
@@ -750,6 +752,7 @@ class SystemSettingsDialog:
             "已保存；留空保持不变" if state.has_password else "不会显示已有密码"
         )
         self._sync_database_auth()
+        self._sync_database_driver_options()
 
     def _load_workspace_state(self, state: WorkspaceConfigState) -> None:
         self.workspace_state = state
@@ -1127,6 +1130,24 @@ class SystemSettingsDialog:
         self.knowledge_status_var.set(message)
         self.knowledge_status_label.configure(fg=color)
 
+    def _on_database_driver_changed(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        # 现代驱动默认加密；老驱动默认不加密，用户可在 Native Client 上自行勾选。
+        self.db_encrypt_var.set(self._driver_family() == "odbc")
+        self._sync_database_driver_options()
+
+    def _driver_family(self) -> str:
+        return sqlserver_driver_family(self.db_driver_var.get())
+
+    def _sync_database_driver_options(self) -> None:
+        # 旧驱动不识别 Encrypt / ApplicationIntent；界面同步关闭这些选项。
+        legacy = self._driver_family() == "legacy"
+        if legacy:
+            self.db_encrypt_var.set(False)
+            self.db_trust_var.set(False)
+        state = "disabled" if legacy or self._testing_database else "normal"
+        for control in self.db_option_buttons:
+            control.configure(state=state)
+
     def _sync_database_auth(self) -> None:
         sql_auth = self.db_auth_var.get() == SQLServerAuthentication.SQL_PASSWORD.value
         state = "normal" if sql_auth and not self._testing_database else "disabled"
@@ -1148,9 +1169,10 @@ class SystemSettingsDialog:
         self.db_driver_combo.configure(
             state="disabled" if busy or not self.database_drivers else "readonly"
         )
-        for control in [*self.db_auth_buttons, *self.db_option_buttons]:
+        for control in self.db_auth_buttons:
             control.configure(state=state)
         self._sync_database_auth()
+        self._sync_database_driver_options()
 
     def _set_embedding_busy(self, busy: bool) -> None:
         self._testing_embedding = busy

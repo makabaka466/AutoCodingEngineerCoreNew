@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from contextlib import closing
 from pathlib import Path
@@ -26,6 +27,25 @@ from autocoding_agent.oracle_config import OracleConnectionConfig
 
 _MODE_LOCK = Lock()
 _MODE_SIGNATURE: tuple[str, str] | None = None
+
+
+def _prepare_oracle_client_environment(directory: str) -> None:
+    """Align ORACLE_HOME/PATH with the configured client so OCI finds its data files.
+
+    A process-level ORACLE_HOME pointing at a different (often 32-bit) client makes
+    OCI timezone initialization fail with ORA-01804 even when lib_dir is correct.
+    """
+
+    if not directory:
+        return
+    client = Path(directory)
+    home = client if (client / "oracore").is_dir() else client.parent
+    if not (home / "oracore").is_dir():
+        return
+    os.environ["ORACLE_HOME"] = str(home)
+    current_path = os.environ.get("PATH", "")
+    if str(client).casefold() not in current_path.casefold():
+        os.environ["PATH"] = f"{client}{os.pathsep}{current_path}"
 
 
 class OracleDatabaseReader:
@@ -67,6 +87,7 @@ class OracleDatabaseReader:
                     if self.config.mode == "thin":
                         oracledb.enable_thin_mode()
                     else:
+                        _prepare_oracle_client_environment(directory)
                         oracledb.init_oracle_client(lib_dir=directory or None)
                         if oracledb.clientversion()[0] < 19:
                             raise ReadOnlyQueryError(
@@ -198,6 +219,7 @@ class OracleDatabaseReader:
             "DPY-3010": "服务端版本不支持 Thin，请核对版本并配置 Thick",
             "DPY-3015": "账号密码验证方式不支持 Thin，请联系 DBA 或配置 Thick",
             "DPY-3001": "服务器要求原生网络加密或校验，请配置 Thick，不要降低数据库安全设置",
+            "ORA-01804": "Oracle 客户端与 ORACLE_HOME 不一致，请重启 ACE 并核对所选客户端目录",
             "DPY-4024": "数据库调用超时，请缩小查询范围并检查网络",
             "DPI-1067": "数据库调用超时，请缩小查询范围并检查网络",
             "DPY-2019": "当前进程已使用 Thin，请统一模式后重启 ACE",

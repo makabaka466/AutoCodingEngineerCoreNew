@@ -145,6 +145,12 @@ def test_oracle_dialog_saves_independent_source_and_does_not_echo_password(root,
     root.deiconify()
     dialog.window.update()
     assert dialog.variables["mode"].get() == "thin"
+    assert dialog.advanced_var.get() is False
+    assert not dialog.advanced_frame.winfo_ismapped()
+    dialog.advanced_var.set(True)
+    dialog._toggle_advanced()
+    dialog.window.update()
+    assert dialog.advanced_frame.winfo_ismapped()
     assert dialog.window.winfo_reqheight() < dialog.window.winfo_screenheight()
     dialog._save()
     definition = service.load().sources[dialog.source_id]
@@ -2051,7 +2057,7 @@ def test_incident_summary_details_and_manual_repair_entry(
     client.session_id = incident.id
     client._render_incident_session(incident)
     transcript = client.transcript.get("1.0", "end")
-    assert "异常总结" in transcript and "解决方案" in transcript
+    assert "结论" in transcript and "解决方案" in transcript
     assert "内部证据详情" not in transcript and "内部查询过程" not in transcript
     assert "历史冗长诊断内容" not in transcript
     assert client.remediation_button.winfo_manager() == "grid"

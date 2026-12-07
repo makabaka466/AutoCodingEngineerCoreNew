@@ -6,13 +6,14 @@ ACE 0.17.0 使用 python-oracledb 3.4.x，不加载 JDBC JAR。用户已提供�
 ## 配置步骤
 
 1. 重启 ACE，系统配置 → 数据库 → 新增 Oracle 数据源。
-2. 填写名称、实际环境、Owner/Schema、所属子项目和用途。
-3. 填写监听地址、端口（默认 1521）、连接类型（service_name 或 sid）和对应值。
+2. 首屏填写名称、实际环境、监听地址、端口（默认 1521），选择 Service Name 或 SID
+   并填写对应值，再填写只读账号和密码。
    不要粘贴 JDBC URL；例如 JDBC URL 中 `@//host:1521/service` 的 service 对应 Service Name。
    不根据显示名称猜测 SID/Service Name，应使用已有连接的实际值。
-4. 填写只读账号和密码。Oracle 19c 默认选择 thin，客户端目录留空。
-5. 点击测试连接，只读查询连接身份并返回数据库版本、服务名和当前 Schema，不读取业务表。
-6. 保存后到项目维护 → 绑定数据源，按需要设置默认菜单库/业务库。新建任务生效。
+3. 需要 Owner/Schema、所属子项目、用途、thick 模式或连接超时时，展开“高级选项”填写。
+   Oracle 19c 默认 thin，客户端目录留空。
+4. 点击测试连接，只读查询连接身份并返回数据库版本、服务名和当前 Schema，不读取业务表。
+5. 保存后到项目维护 → 绑定数据源，按需要设置默认菜单库/业务库。新建任务生效。
    旧任务不会悄悄替换原绑定，连接或环境变化后需核对并新建任务。
 
 密码保存到操作系统凭据管理器，不写入项目 MD、JSON 连接文件或模型上下文；编辑时不回显。
@@ -24,6 +25,8 @@ ACE 0.17.0 使用 python-oracledb 3.4.x，不加载 JDBC JAR。用户已提供�
 Thin 无需额外 Oracle Client，官方支持 Oracle Database 12.1 及以上，适合当前 19c 环境。
 若服务器要求原生网络加密或账号密码验证方式不受 Thin 支持，可显式配置 Thick。
 ACE 的 Thick 要求 Oracle Client 19 或更新版本，以保证支持调用超时；客户端位数需与 Python 一致。
+Thick 加载前会按所选客户端目录对齐 ORACLE_HOME/PATH，避免本机其他 32 位 Oracle 客户端导致
+ORA-01804；切换模式或客户端目录后需重启 ACE。
 Oracle Client 19 与 11.2 及以上数据库兼容，较新客户端的最低服务端版本可能不同，应按实际版本选择。
 
 python-oracledb 的模式属于整个进程，不属于单条连接。同一 ACE 进程内所有 Oracle 数据源须使用

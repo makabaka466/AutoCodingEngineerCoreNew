@@ -190,7 +190,8 @@ def test_reclassifying_the_original_failure_requires_addressing_the_saved_gap(tm
         assert result.trace.root_cause == local.trace.direct_cause
         assert result.task_state.value == "completed" and len(runtime.turns) == 2
         saved = restarted.get_session(result.session_id)
-        assert "上轮疑点的核实依据：handler.py:1" in saved.messages[-1].content
+        assert "## 上轮疑点核实" in saved.messages[-1].content
+        assert "handler.py:1" in saved.messages[-1].content
         assert all("gap_resolution" not in e.data.get("trace", {}) for e in saved.events)
         return
     assert result.task_state.value == "waiting_input" and result.trace.root_cause is None
@@ -369,7 +370,7 @@ def test_root_returned_as_finish_is_requested_keeps_full_report(tmp_path, monkey
     session = engine.get_session(result.session_id)
     assert result.task_state.value == "completed" and session.can_remediate
     assert result.trace.root_cause and not session.trace_closed_by_user
-    assert "直接原因：" in result.message and "上游根因：" in result.message
+    assert "## 直接原因" in result.message and "## 上游根因" in result.message
     assert not engine._stop_requested(session.id)
     assert not engine.sessions.trace_finish_requested(session.id, 1)
 
@@ -469,3 +470,26 @@ def test_data_cause_is_bound_to_business_query_in_the_incident_environment(
         assert problem.assessment.evidence == session.trace.evidence + session.trace.root_evidence
     else:
         assert session.trace is None
+
+
+def test_solution_ready_query_gets_one_delivery_recheck(tmp_path):
+    query = decision("query")
+    query.recommended_actions = ["更换 tray 盘包装。"]
+    engine, runtime = make_engine(tmp_path, [
+        decision("question"),
+        query,
+        decision("root"),
+    ])
+
+    opened = engine.start(tmp_path, "查订单来源")
+    result = engine.send(opened.session_id, "继续")
+
+    assert result.task_state.value == "completed"
+    assert engine.database.queries == []
+    assert "Return the conclusion" in runtime.turns[2].user_message
+    saved = engine.get_session(opened.session_id)
+    assert any(
+        event.type == EventType.POLICY_REPAIR_REQUESTED
+        and event.data.get("policy") == "solution_first"
+        for event in saved.events
+    )

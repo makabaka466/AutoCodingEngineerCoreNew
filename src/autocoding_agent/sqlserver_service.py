@@ -73,7 +73,8 @@ class SQLServerConnectionService:
         drivers = self.drivers()
         if not drivers:
             raise SQLServerConfigError(
-                "未检测到 Microsoft SQL Server ODBC 驱动，请先安装 ODBC Driver 17 或 18。"
+                "未检测到 SQL Server ODBC 驱动，请安装 ODBC Driver 17/18，"
+                "或使用系统自带的 SQL Server / SQL Native Client 驱动。"
             )
         if config.driver not in drivers:
             raise SQLServerConfigError(f"所选 ODBC 驱动未安装：{config.driver}")

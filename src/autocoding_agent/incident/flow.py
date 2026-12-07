@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
@@ -141,6 +142,11 @@ from autocoding_agent.services.task.recovery_context import (
 from autocoding_agent.services.task.stop_control import StopControl
 
 logger = logging.getLogger("autocoding_agent.incident.engine")
+
+# 用户明确要求继续追查上游时，方案优先的查询门控让路。
+_ROOT_CAUSE_REQUEST = re.compile(
+    r"继续追查|继续调查|继续排查|追根因|根因|上游|root cause|upstream", re.I,
+)
 
 
 class IncidentEngine:
@@ -759,6 +765,7 @@ class IncidentEngine:
         trace_rechecks = 0
         write_repair_rounds = 0
         assessment_repair_used = False
+        solution_gate_used = False
         previous_trace_progress = None
         budget_closure_requested = False
         first_investigation_turn = True
@@ -1331,6 +1338,36 @@ class IncidentEngine:
                 self.sessions.save(session)
                 continue
 
+            # 决策里已经写了方案，却仍要查库：先交付方案；继续查需要用户明确要求或具体缺口。
+            if (decision.status == IncidentStatus.QUERY_REQUIRED
+                    and session.can_finish_trace and decision.recommended_actions
+                    and not solution_gate_used
+                    and not _ROOT_CAUSE_REQUEST.search(external_message or "")
+                    and not (decision.assessment and decision.assessment.missing)):
+                solution_gate_used = True
+                session.events.append(AgentEvent(
+                    type=EventType.POLICY_REPAIR_REQUESTED,
+                    message="Requested a solution-first response before another query.",
+                    actor="host", command_id=command.id, correlation_id=run.id,
+                    data={"policy": "solution_first", "repair_round": 1,
+                          "workflow": "incident"},
+                ))
+                session.messages.append(ChatMessage(
+                    role=MessageRole.SYSTEM,
+                    content="已有可核验的直接原因，正在要求先交付结论和方案；本次查询未执行。",
+                ))
+                pending_message = (
+                    "You already have a verified direct cause. Return the conclusion and a "
+                    "concrete solution now: conclusion, direct cause, numbered solution steps, "
+                    "causal chain, verified references and open checks. Do not request another "
+                    "query unless the user asked to continue root-cause investigation or you "
+                    "name a remaining gap in assessment.missing that would change the conclusion."
+                )
+                session.last_decision = None
+                session.status = None
+                session.updated_at = utc_now()
+                self.sessions.save(session)
+                continue
             # 接受当前决定并转换任务状态；查询决定稍后由宿主自动执行。
             session.last_decision = decision
             session.status = decision.status

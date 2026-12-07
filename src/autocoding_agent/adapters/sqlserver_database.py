@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 from contextlib import closing
-from typing import Any
+from typing import Any, Literal
 
 import pyodbc
 
@@ -55,19 +55,50 @@ CROSS APPLY (SELECT CASE WHEN pos < 0 THEN 0 ELSE pos END AS start_pos) AS bound
 """
 
 
+SQLServerDriverFamily = Literal["odbc", "native_client", "legacy"]
+
+
+def sqlserver_driver_family(driver: str) -> SQLServerDriverFamily:
+    """Classify a driver by the connection-string keywords it understands."""
+
+    name = driver.casefold()
+    if "odbc driver" in name:
+        return "odbc"
+    if "native client" in name:
+        return "native_client"
+    return "legacy"
+
+
 def available_sqlserver_drivers(
     supplier: Callable[[], Sequence[str]] = pyodbc.drivers,
 ) -> list[str]:
-    """Return installed SQL Server ODBC drivers, newest names first."""
+    """Return installed SQL Server ODBC drivers, modern ones first."""
 
-    drivers = [name for name in supplier() if "sql server" in name.casefold()]
+    drivers = [
+        name
+        for name in supplier()
+        if "sql server" in name.casefold() or "sql native client" in name.casefold()
+    ]
 
     def priority(name: str) -> tuple[int, int, str]:
         versions = re.findall(r"\d+", name)
-        version = int(versions[-1]) if versions else 0
-        return (int("odbc driver" in name.casefold()), version, name)
+        version = int(versions[0]) if versions else 0
+        family = sqlserver_driver_family(name)
+        rank = {"odbc": 2, "native_client": 1, "legacy": 0}[family]
+        return (rank, version, name)
 
     return sorted(drivers, key=priority, reverse=True)
+
+
+def _application_intent_supported(driver: str, family: SQLServerDriverFamily) -> bool:
+    # ApplicationIntent arrived with SQL Server Native Client 11.0; older Native
+    # Client and the built-in SQL Server driver reject it.
+    if family == "odbc":
+        return True
+    if family == "native_client":
+        versions = re.findall(r"\d+", driver)
+        return bool(versions) and int(versions[0]) >= 11
+    return False
 
 
 class SQLServerDatabaseReader:
@@ -105,10 +136,12 @@ class SQLServerDatabaseReader:
         with closing(self._connect()) as connection:
             connection.timeout = self.query_timeout_seconds
             cursor = connection.cursor()
-            cursor.execute("SELECT DB_NAME()")
+            cursor.execute("SELECT DB_NAME(), SERVERPROPERTY('ProductVersion')")
             row = cursor.fetchone()
         selected_database = str(row[0]) if row else self.config.database
-        return f"连接成功 · {self.config.server} / {selected_database}"
+        version = str(row[1]) if row and len(row) > 1 and row[1] else ""
+        suffix = f" · SQL Server {version}" if version else ""
+        return f"连接成功 · {self.config.server} / {selected_database}{suffix}"
 
     def describe_schema(self) -> str:
         """Return a bounded list of user tables and columns, never business rows."""
@@ -249,16 +282,28 @@ ORDER BY s.name, t.name, c.column_id
             raise ReadOnlyQueryError(self._safe_error("SQL Server connection failed", exc)) from exc
 
     def _connection_string(self) -> str:
-        server = f"tcp:{self.config.server},{self.config.port}"
+        family = sqlserver_driver_family(self.config.driver)
+        server = self.config.server
+        # A named instance resolves its port through SQL Browser; appending one makes
+        # the target invalid for both old and new drivers.
+        if "\\" not in server and "," not in server:
+            server = f"{server},{self.config.port}"
+        if family == "odbc" and "\\" not in server:
+            server = f"tcp:{server}"
         parts = [
             f"DRIVER={_odbc_value(self.config.driver)}",
             f"SERVER={_odbc_value(server)}",
             f"DATABASE={_odbc_value(self.config.database)}",
-            f"Encrypt={'yes' if self.config.encrypt else 'no'}",
-            "TrustServerCertificate="
-            + ("yes" if self.config.trust_server_certificate else "no"),
-            "ApplicationIntent=ReadOnly",
         ]
+        if family in {"odbc", "native_client"}:
+            parts.append(f"Encrypt={'yes' if self.config.encrypt else 'no'}")
+            if self.config.encrypt:
+                parts.append(
+                    "TrustServerCertificate="
+                    + ("yes" if self.config.trust_server_certificate else "no")
+                )
+        if _application_intent_supported(self.config.driver, family):
+            parts.append("ApplicationIntent=ReadOnly")
         if self.config.authentication == SQLServerAuthentication.WINDOWS:
             parts.append("Trusted_Connection=yes")
         else:

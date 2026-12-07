@@ -289,6 +289,66 @@ def test_sqlserver_drivers_prefer_modern_odbc_driver() -> None:
     assert drivers == ["ODBC Driver 17 for SQL Server", "SQL Server"]
 
 
+def test_sqlserver_drivers_include_legacy_native_client() -> None:
+    drivers = available_sqlserver_drivers(
+        lambda: [
+            "SQL Server",
+            "SQL Native Client",
+            "ODBC Driver 18 for SQL Server",
+            "Oracle in OraDB19Home1",
+        ]
+    )
+
+    assert drivers == [
+        "ODBC Driver 18 for SQL Server",
+        "SQL Native Client",
+        "SQL Server",
+    ]
+
+
+def test_legacy_driver_connection_string_omits_modern_keywords() -> None:
+    reader = SQLServerDatabaseReader(
+        _config(
+            driver="SQL Server",
+            authentication=SQLServerAuthentication.SQL_PASSWORD,
+            username="reader",
+        ),
+        password="secret",
+    )
+
+    connection_string = reader._connection_string()
+
+    assert "SERVER={sql.internal,1433}" in connection_string
+    assert "UID={reader}" in connection_string
+    assert "PWD={secret}" in connection_string
+    assert "Encrypt=" not in connection_string
+    assert "TrustServerCertificate=" not in connection_string
+    assert "ApplicationIntent=" not in connection_string
+
+
+def test_native_client_10_keeps_encryption_but_omits_read_routing() -> None:
+    reader = SQLServerDatabaseReader(
+        _config(driver="SQL Server Native Client 10.0"),
+    )
+
+    connection_string = reader._connection_string()
+
+    assert "SERVER={sql.internal,1433}" in connection_string
+    assert "Encrypt=yes" in connection_string
+    assert "ApplicationIntent=" not in connection_string
+
+
+def test_named_instance_server_does_not_append_port() -> None:
+    reader = SQLServerDatabaseReader(
+        _config(server=r"sql.internal\MES"),
+    )
+
+    connection_string = reader._connection_string()
+
+    assert "SERVER={sql.internal\\MES}" in connection_string
+    assert ",1433" not in connection_string
+
+
 def procedure(**request):
     return DataQuery(
         name="read_rule", purpose="核对实际报错分支", query_kind="procedure_definition",

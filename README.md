@@ -39,7 +39,8 @@
 完整菜单目录与路径映射已在 0.19.0 接入，配置见 [入口配置说明](docs/NAVIGATION.md)。
 
 Oracle 接入（0.17.0）：系统配置 → 数据库 → 新增 Oracle 数据源，填写监听地址、端口、
-Service Name 或 SID、只读账号和密码，以及名称、实际环境、Owner、子项目与用途。
+Service Name 或 SID、只读账号和密码，以及名称、实际环境；Owner、子项目、用途、
+驱动模式和连接超时收在“高级选项”中。
 点击“测试连接”会读取实际数据库版本、服务名和当前 Schema；保存后到项目维护中绑定，新建对话使用。
 用户确认的服务端为 Oracle 19.15.0.0.0，可先用默认 thin；无需 JDBC JAR 或 Instant Client。
 若服务器要求原生网络加密或特殊账号验证，可使用 thick 并配置匹配 Python 位数的 Oracle Client 19+。
@@ -49,6 +50,8 @@ Service Name 或 SID、只读账号和密码，以及名称、实际环境、Own
 项目多数据源（0.16.0）：
 
 1. 系统配置 → 数据库，在顶部选择“新增 SQL Server”，填写连接并测试。
+   老版本 SQL Server 可在“ODBC 驱动”中选择 SQL Native Client 或 SQL Server 旧驱动；
+   ACE 会按驱动省略其不支持的 Encrypt / ApplicationIntent 参数，旧驱动默认不加密。
 2. 点击“保存数据库配置”，填写名称、实际环境、Schema、子项目与用途；密码独立保存在系统凭据管理器。
 3. 项目维护 → 选择已保存项目 →“绑定数据源”，勾选允许查询的库，可分别指定默认菜单库和默认业务库。
 4. 新建任务后生效；查询详情显示来源名称、环境及配置的 Schema。多个库存在歧义且没有默认值时，不会自动取第一个。
@@ -214,7 +217,8 @@ SQL Server 配置，会发送必要诊断上下文到配置端点，执行前需
 - 一个可用的 Anthropic 兼容端点、模型名和 API Key
 - 需要真实语义 RAG 时使用 Voyage Embedding 端点和 API Key；未配置时继续使用模拟检索器
 - 可选 Hermes Agent；安装后设置 `HERMES_HOME` 并确保 `hermes.exe` 可执行即可自动发现 Skill
-- 两套流程需要查询业务数据时，需安装 Microsoft ODBC Driver 17 或 18 for SQL Server
+- 两套流程需要查询业务数据时，需安装 Microsoft ODBC Driver 17 或 18 for SQL Server，
+  或使用系统自带的 SQL Native Client / SQL Server 旧驱动连接老版本 SQL Server
 
 安装项目依赖：
 
