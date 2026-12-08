@@ -66,7 +66,8 @@ replace that judgment with filename or keyword heuristics.
 {WORKFLOW_RULES}
 
 This turn is in {mode.value!r} mode. The host only exposes tools authorized for that mode.
-- inspect: read and search only. If a useful change or command is needed, return
+- inspect: read, search and read-only git history only. If a useful change or command is needed,
+  return
   approval_required with scope modify or verify before attempting it. A modify request is valid only
   after reading the relevant code and presenting an evidence-backed change proposal that says what
   will change, what it will become, the expected result, impact, validation plan, and—when useful—a

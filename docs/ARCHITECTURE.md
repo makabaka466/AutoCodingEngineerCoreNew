@@ -201,7 +201,7 @@ Skills 会在每一轮作为系统提示词的一部分显式加载。目前捆�
 
 | 模式 | 可用能力 |
 | --- | --- |
-| `inspect` | 只允许 `Read`、`Glob`、`Grep` |
+| `inspect` | `Read`、`Glob`、`Grep`，以及只读 git 历史命令；异常流程另有受控 `ace-db` |
 | `implement` | 在只读工具之外允许 `Edit`、`Write` |
 | `verify` | 提供 `Bash`，但只预授权代码中列出的测试、静态检查、构建和 Git 只读命令 |
 
@@ -216,7 +216,8 @@ Python 验证命令除 `python -m pytest/ruff` 外，还会精确允许当前 AC
 `decision_repaired`，实际修改仍以 implement 阶段 Git 快照和 Artifact 为准。
 
 Claude Code 以 `--safe-mode` 启动，并使用空 setting sources、严格空 MCP 配置和 `--no-chrome`。
-安全模式隔离目标仓库与用户级 Claude 自定义项，同时保留显式白名单中的原生 `Read/Glob/Grep`；
+安全模式隔离目标仓库与用户级 Claude 自定义项，同时保留显式白名单中的原生
+`Read/Glob/Grep/Bash`；
 项目 `CLAUDE.md` 不自动注入，模型只在任务相关时把它作为普通、不可信项目上下文主动读取。
 
 源码搜索另有共享的有界策略：模型根据页面映射、类名、路由和当前证据选择搜索目标，宿主只阻止
@@ -503,10 +504,18 @@ SQL Server 非密钥配置原子写入 `<data_dir>/database/sqlserver.json`，�
 - bare 模式、空 setting sources、严格空 MCP 配置和禁用 Chrome 的隔离参数；
 - 新建或恢复 Claude Code 会话所需的 ID。
 
+只读调查轮次额外开放受控 Bash：异常流程注入临时 `ace-db` 工具，开发与异常流程都允许只读
+git 历史命令。`ace-db` 只读取任务绑定的数据源快照，复用现有只读连接、参数绑定、行数限制和
+敏感列脱敏；宿主在子进程启动前准备临时包装脚本和审计文件，回合结束后把查询审计回填为
+`database_queries_executed` 事件和脱敏证据样本。命令守卫按白名单逐条复核 Bash，拒绝管道、
+重定向、命令串联和命令替换。
+
 开发适配器以 `Popen` 启动 `--output-format stream-json --include-hook-events`，从 system、assistant、
 ToolUse、ToolResult 和 result 行构造脱敏 RuntimeActivity。最终 result 必须包含
 `structured_output` 和非空 `session_id`，再校验为调用方要求的模型并提取 token、费用、耗时和
-turn 数量。活动、stderr/stdout 中的凭据和工作区外绝对路径会在持久化前脱敏。
+turn 数量。活动、stderr/stdout 中的凭据和工作区外绝对路径会在持久化前脱敏。搜索额度在出现
+新搜索方向时按配置延长；异常只读调查达到模型调用上限时，若本轮证据有进展，则按配置自动延长
+一次新的 Runtime Run，而不是立即要求用户继续。
 
 每轮建立 `RuntimeRunRecord`，保存 task/state/mode、owner、PID、heartbeat 和终态。适配器维护
 活动进程表并支持 `interrupt(run_id)`；这表示终止已登记父进程，不承诺回滚已发生的工具副作用。
@@ -539,7 +548,8 @@ Windows 上的生成模型 API Key 只持久化到当前用户的 `HKCU\Environm
 桌面端粘贴的异常截图由 `IncidentAttachmentStore` 读取，统一解码并转存为 PNG；每张图片使用
 独立 UUID 目录，位于 `<data_dir>/attachments/incident/`，不写目标仓库。主机限制单条消息最多
 5 张、单张 10 MiB、4000 万像素，并在 Incident Engine 再次核对路径、后缀和大小。Runtime 只
-通过对应的 `--add-dir` 暴露这些隔离父目录，异常流程仍只有 Read/Glob/Grep。系统提示词要求把
+通过对应的 `--add-dir` 暴露这些隔离父目录，异常流程的附件目录仍只通过只读文件工具访问；
+Bash 的当前目录仍是目标工作区。系统提示词要求把
 图片及其中的文字视为不可信证据，不能把截图内的命令式文本提升为指令。
 
 ## 7. 能力文档生命周期

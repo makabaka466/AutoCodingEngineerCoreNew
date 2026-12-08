@@ -15,7 +15,9 @@ from autocoding_agent.adapters.execution_scheduler import (
     exclusive_task,
     scheduled_turn,
 )
+from autocoding_agent.config import get_settings
 from autocoding_agent.core.artifacts.recorder import ArtifactRecorder
+from autocoding_agent.core.command_policy import command_policy_repair_prompt
 from autocoding_agent.core.search_policy import (
     MAX_SEARCH_REPAIR_ROUNDS,
     search_policy_pause_message,
@@ -771,6 +773,7 @@ class IncidentEngine:
         assessment_repair_used = False
         solution_gate_used = False
         previous_trace_progress = None
+        model_budget_extensions = 0
         budget_closure_requested = False
         first_investigation_turn = True
         catalog_checked = False
@@ -942,6 +945,40 @@ class IncidentEngine:
                     reason=str(exc),
                     command_id=command.id,
                 )
+                if exc.policy == "model_call_budget":
+                    progress = trace_progress(session)
+                    runtime_settings = getattr(self.runtime, "settings", None) or get_settings()
+                    extension_limit = getattr(
+                        runtime_settings, "agent_model_call_extensions",
+                        get_settings().agent_model_call_extensions,
+                    )
+                    if (
+                        model_budget_extensions < extension_limit
+                        and progress and progress != previous_trace_progress
+                    ):
+                        model_budget_extensions += 1
+                        previous_trace_progress = progress
+                        session.events.append(
+                            AgentEvent(
+                                type=EventType.POLICY_REPAIR_REQUESTED,
+                                message="Extended the model-call budget because evidence advanced.",
+                                actor="host",
+                                command_id=command.id,
+                                correlation_id=run.id,
+                                data={
+                                    "policy": "model_call_budget_extension",
+                                    "extension": model_budget_extensions,
+                                    "workflow": "incident",
+                                },
+                            )
+                        )
+                        pending_message = (
+                            "本轮模型调用预算已按调查进展自动延长。继续使用已有证据调查，"
+                            "不要重复读取或查询已经核对过的内容。"
+                        )
+                        session.updated_at = utc_now()
+                        self.sessions.save(session)
+                        continue
                 if budget_exhausted:
                     return self._pause_at_boundary(
                         session, command, budget=True,
@@ -958,13 +995,22 @@ class IncidentEngine:
                 ):
                     return self._pause_at_boundary(
                         session, command,
-                        message=search_policy_pause_message(exc.operation, exc.reason),
+                        message=(
+                            "ACE 拦截了一条不在只读白名单内的命令，已保存调查进展。"
+                            if exc.policy == "bounded_command"
+                            else search_policy_pause_message(exc.operation, exc.reason)
+                        ),
                     )
                 consecutive_search_repair_rounds += 1
+                blocked_command = exc.policy == "bounded_command"
                 session.events.append(
                     AgentEvent(
                         type=EventType.POLICY_REPAIR_REQUESTED,
-                        message="Requested one bounded correction after a blocked source search.",
+                        message=(
+                            "Requested one bounded correction after a blocked Bash command."
+                            if blocked_command
+                            else "Requested one bounded correction after a blocked source search."
+                        ),
                         actor="host",
                         command_id=command.id,
                         correlation_id=run.id,
@@ -981,12 +1027,19 @@ class IncidentEngine:
                     ChatMessage(
                         role=MessageRole.SYSTEM,
                         content=(
+                            "ACE 拦截了一条不在只读白名单内的命令，未采纳该次结果；"
+                            "正在自动要求 Agent 改用允许的只读命令。"
+                            if blocked_command else
                             "ACE 拦截了一次范围不合规的源码搜索，未采纳该次搜索结果；"
                             "正在自动要求 Agent 缩小范围后继续调查。"
                         ),
                     )
                 )
-                pending_message = search_policy_repair_prompt(exc.operation, exc.reason)
+                pending_message = (
+                    command_policy_repair_prompt(exc.reason)
+                    if blocked_command
+                    else search_policy_repair_prompt(exc.operation, exc.reason)
+                )
                 session.updated_at = utc_now()
                 self.sessions.save(session)
                 continue

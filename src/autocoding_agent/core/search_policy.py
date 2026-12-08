@@ -29,8 +29,9 @@ BOUNDED_SEARCH_RULES = f"""## Bounded source search
   Combine related symbols in one search. Reuse unchanged evidence; recheck changed files.
 - At {SEARCH_REVIEW_AFTER} combined Glob/Grep calls, publish a short factual checkpoint:
   target/read files, findings, gaps and next scope. No private reasoning. Continue only for a
-  named gap; summarize before {MAX_SEARCH_CALLS_PER_TURN} calls.
-  The host pauses at the limit. Read is not counted. Directory changes do not reset the budget.
+  named gap; summarize before the host's current limit. New directions may extend it up to a hard
+  ceiling; the host pauses when progress stops. Read is not counted. Directory changes do not
+  reset the budget.
 - Search distinctive clues first. Glob may list filenames anywhere inside authorized roots.
 - Grep requires head_limit 1..{MAX_GREP_RESULTS}; path and language filters are optional.
   Stay within workspace/host-authorized read-only
@@ -57,6 +58,8 @@ class BoundedSearchGuard:
         additional_roots: list[str] | tuple[str, ...] = (),
         *,
         max_calls: int = MAX_SEARCH_CALLS_PER_TURN,
+        hard_limit: int = MAX_SEARCH_CALLS_PER_TURN,
+        extension: int = 0,
     ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         roots = [self.workspace]
@@ -64,8 +67,13 @@ class BoundedSearchGuard:
             if value:
                 roots.append(Path(value).expanduser().resolve())
         self.allowed_roots = tuple(dict.fromkeys(roots))
-        self.max_calls = max_calls
+        self.base_limit = max_calls
+        self.max_calls = min(max_calls, hard_limit)
+        self.hard_limit = max(self.max_calls, hard_limit)
+        self.extension = max(0, extension)
         self.calls = 0
+        self.extensions = 0
+        self._new_searches_since_limit = 0
         # 目录统计只用于观察收敛情况，不给切换目录的搜索额外额度。
         self.directory_calls: dict[str, int] = {}
         self._seen_tools: dict[str, tuple[str, Any]] = {}
@@ -86,12 +94,6 @@ class BoundedSearchGuard:
                 return None
             self._seen_tools.pop(tool_use_id, None)
         self.calls += 1
-        if self.calls > self.max_calls:
-            return SearchPolicyViolation(
-                tool_name=tool_name,
-                reason=f"单轮 Glob/Grep 调用超过 {self.max_calls} 次预算",
-                budget_exhausted=True,
-            )
         if not isinstance(raw_input, dict):
             return self._violation(tool_name, "搜索参数不是有效对象")
 
@@ -109,14 +111,22 @@ class BoundedSearchGuard:
             directory.relative_to(self.workspace).as_posix().casefold()
             if _is_relative_to(directory, self.workspace) else "<AUTHORIZED_ROOT>"
         )
-        self.directory_calls[self.last_directory] = (
-            self.directory_calls.get(self.last_directory, 0) + 1
-        )
         search_key = (
             normalized_tool, str(self._resolved_path(path_value or ".")).casefold(),
             str(raw_input.get("pattern") or ""),
             str(raw_input.get("glob") or raw_input.get("type") or ""),
         )
+        if self.calls > self.max_calls and not self._extend_budget():
+            return SearchPolicyViolation(
+                tool_name=tool_name,
+                reason=f"单轮 Glob/Grep 调用超过 {self.max_calls} 次预算",
+                budget_exhausted=True,
+            )
+        self.directory_calls[self.last_directory] = (
+            self.directory_calls.get(self.last_directory, 0) + 1
+        )
+        if search_key not in self._searches:
+            self._new_searches_since_limit += 1
         self.last_repeat_count = self._searches.get(search_key, 0) + 1
         self._searches[search_key] = self.last_repeat_count
         if normalized_tool == "glob":
@@ -127,11 +137,26 @@ class BoundedSearchGuard:
             self._seen_tools[tool_use_id] = (normalized_tool, raw_input)
         return violation
 
+    def _extend_budget(self) -> bool:
+        """有新的搜索方向时按额度延长，重复搜索不能无限续期。"""
+        if self.extension <= 0 or self.max_calls >= self.hard_limit:
+            return False
+        required = max(5, self.extension // 2)
+        if self._new_searches_since_limit < required:
+            return False
+        self.max_calls = min(self.hard_limit, self.max_calls + self.extension)
+        self.extensions += 1
+        self._new_searches_since_limit = 0
+        return True
+
     def progress_data(self) -> dict[str, Any]:
         """只记录计数与目录，不存源码正文；不能用统计替代入口确认。"""
         return {
             "search_calls": min(self.calls, self.max_calls),
             "search_limit": self.max_calls,
+            "search_base_limit": self.base_limit,
+            "search_hard_limit": self.hard_limit,
+            "search_extensions": self.extensions,
             "search_directory": self.last_directory,
             "directory_calls": dict(self.directory_calls),
             "repeat_count": self.last_repeat_count,

@@ -16,6 +16,8 @@ from autocoding_agent.model.investigation.assessment import (
 from autocoding_agent.model.task.progress import ProgressPhase
 
 WORKFLOW_RULES = """## Advancement
+In inspect mode Bash is limited to read-only `git status/diff/log/show/blame/ls-files/rev-parse`
+(and, in incident work, `ace-db`). Never use pipes, redirection, `;`, `&&` or other commands.
 Always return call_summary in the user language: checked, finding, next_step. Cite concrete
 files, queries or image numbers; public facts only. Between tool batches briefly report findings.
 Return assessment: facts, reason, gaps, evidence (Read paths, query names, test IDs).

@@ -42,3 +42,7 @@ class RuntimeTurn(BaseModel):
     capability_dir: str | None = None
     additional_dirs: list[str] = Field(default_factory=list, max_length=5)
     attachment_paths: list[str] = Field(default_factory=list, max_length=5)
+    environment: dict[str, str] = Field(
+        default_factory=dict,
+        description="本轮 Runtime 子进程的追加环境变量，只由宿主构造。",
+    )

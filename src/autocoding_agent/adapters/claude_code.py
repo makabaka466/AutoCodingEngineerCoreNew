@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 
 from autocoding_agent.adapters.process_options import hidden_window_options
 from autocoding_agent.config import Settings, resolve_claude_command
+from autocoding_agent.core.command_policy import BashCommandGuard, BashPolicyViolation
 from autocoding_agent.core.models import AgentDecision, AgentUsage, RuntimeResult, RuntimeTurn
 from autocoding_agent.core.runtime.models import RuntimeActivity, RuntimeEventKind
 from autocoding_agent.core.search_policy import BoundedSearchGuard, SearchPolicyViolation
@@ -57,6 +58,20 @@ class ClaudeCodeSearchPolicyError(ClaudeCodeError, RuntimePolicyBlockedError):
             policy=("source_search_budget" if violation.budget_exhausted
                     else "bounded_source_search"),
             operation=violation.tool_name,
+            reason=violation.reason,
+            retryable=violation.retryable,
+        )
+
+
+class ClaudeCodeCommandPolicyError(ClaudeCodeError, RuntimePolicyBlockedError):
+    """A Bash command fell outside ACE's read-only allowlist."""
+
+    def __init__(self, violation: BashPolicyViolation) -> None:
+        RuntimePolicyBlockedError.__init__(
+            self,
+            "ACE 拦截了一条不在只读白名单内的 Bash 命令。",
+            policy="bounded_command",
+            operation="Bash",
             reason=violation.reason,
             retryable=violation.retryable,
         )
@@ -255,6 +270,7 @@ class ClaudeCodeRuntime:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env={**os.environ, **turn.environment},
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -333,7 +349,11 @@ class ClaudeCodeRuntime:
         search_guard = BoundedSearchGuard(
             turn.workspace,
             [item for item in [turn.capability_dir, *turn.additional_dirs] if item],
+            max_calls=self.settings.agent_search_budget,
+            hard_limit=self.settings.agent_search_hard_limit,
+            extension=self.settings.agent_search_extension,
         )
+        command_guard = BashCommandGuard(turn.allowed_tools)
         try:
             if isinstance(getattr(process, "pid", None), int):
                 event_sink(RuntimeActivity(
@@ -477,6 +497,29 @@ class ClaudeCodeRuntime:
                         )
                         self._terminate_process(process)
                         raise ClaudeCodeSearchPolicyError(violation)
+                    blocked_command = _command_policy_violation(part, command_guard)
+                    if blocked_command is not None:
+                        event_sink(
+                            RuntimeActivity(
+                                run_id=run_id,
+                                kind=RuntimeEventKind.POLICY_BLOCKED,
+                                summary="ACE blocked a Bash command outside the allowlist.",
+                                tool_name="Bash",
+                                data={
+                                    "reason": blocked_command.reason,
+                                    "command_chars": len(blocked_command.command),
+                                    "budget_exhausted": False,
+                                },
+                            )
+                        )
+                        logger.warning(
+                            "command_policy_blocked session_id=%s run_id=%s reason=%s",
+                            turn.session_id,
+                            run_id,
+                            blocked_command.reason,
+                        )
+                        self._terminate_process(process)
+                        raise ClaudeCodeCommandPolicyError(blocked_command)
                     for activity in _stream_activities(
                         part,
                         run_id=run_id,
@@ -583,6 +626,7 @@ class ClaudeCodeRuntime:
                 errors="replace",
                 timeout=self.settings.claude_timeout_seconds,
                 check=False,
+                env={**os.environ, **turn.environment},
                 **hidden_window_options(),
             )
         except FileNotFoundError as exc:
@@ -1076,6 +1120,25 @@ def _tool_result_chars(envelope: dict[str, Any]) -> int:
                 if isinstance(item, dict) and isinstance(item.get("text"), str)
             )
     return total
+
+
+def _command_policy_violation(
+    envelope: dict[str, Any],
+    guard: BashCommandGuard,
+) -> BashPolicyViolation | None:
+    if envelope.get("type") != "assistant":
+        return None
+    message = envelope.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return None
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        violation = guard.inspect(str(block.get("name") or ""), block.get("input"))
+        if violation is not None:
+            return violation
+    return None
 
 
 def _search_policy_violation(

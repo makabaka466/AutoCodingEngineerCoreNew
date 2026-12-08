@@ -890,6 +890,12 @@ Web 模式。
 | `AUTO_CODING_CLAUDE_MODEL` | `deepseek-v4-pro` | 传给 Claude Code 的模型名 |
 | `AUTO_CODING_CLAUDE_TIMEOUT_SECONDS` | `600` | 单轮超时，最小 10 秒 |
 | `AUTO_CODING_MAX_BUDGET_USD` | `None` | 可选单轮 Claude Code 预算参数，必须大于 0 |
+| `AUTO_CODING_AGENT_MAX_MODEL_CALLS_PER_RUN` | `60` | 单次 Runtime 调用的模型调用上限；范围 10–500 |
+| `AUTO_CODING_AGENT_MODEL_CALL_EXTENSIONS` | `2` | 异常只读调查达到模型调用上限后，按证据进展自动延长的次数，范围 0–5 |
+| `AUTO_CODING_AGENT_SEARCH_BUDGET` | `50` | 单轮源码搜索基础额度，范围 10–200 |
+| `AUTO_CODING_AGENT_SEARCH_HARD_LIMIT` | `100` | 自动延长后的搜索硬上限，范围 10–500 |
+| `AUTO_CODING_AGENT_SEARCH_EXTENSION` | `25` | 有新搜索方向时每次延长的额度，范围 5–100 |
+| `AUTO_CODING_INCIDENT_MAX_LIVE_DB_QUERIES` | `20` | 每次异常调查通过 `ace-db` 执行的只读查询总数，范围 1–100 |
 | `AUTO_CODING_DATA_DIR` | `~/.autocoding-agent` | 会话与能力数据根目录 |
 | `AUTO_CODING_INCIDENT_SQLITE_PATH` | `None` | 可选的异常诊断 SQLite 文件路径；连接始终以只读模式打开 |
 | `AUTO_CODING_DATABASE_MAX_ROWS` | `100` | 两套流程每条查询的主机返回行数上限，范围 1–1000；模型契约最多请求 100 行 |

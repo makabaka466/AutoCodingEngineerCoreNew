@@ -17,6 +17,19 @@ class PolicyProfile:
     permission_mode: str = "dontAsk"
 
 
+READ_ONLY_TOOLS = ("Read", "Glob", "Grep", "Bash")
+# 只读调查允许的版本历史命令；Bash 仍由宿主命令守卫逐条复核。
+READ_ONLY_GIT_RULES = (
+    "Bash(git status:*)",
+    "Bash(git diff:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(git blame:*)",
+    "Bash(git ls-files:*)",
+    "Bash(git rev-parse:*)",
+)
+
+
 class ExecutionPolicy:
     """Map an already-approved mode to the tools Claude Code may use."""
 
@@ -81,7 +94,10 @@ class ExecutionPolicy:
 
     def profile(self, mode: AgentMode) -> PolicyProfile:
         if mode == AgentMode.INSPECT:
-            return PolicyProfile(self._READ_ONLY, self._READ_ONLY)
+            return PolicyProfile(
+                READ_ONLY_TOOLS,
+                (*self._READ_ONLY, *READ_ONLY_GIT_RULES),
+            )
         if mode == AgentMode.IMPLEMENT:
             tools = (*self._READ_ONLY, "Edit", "Write")
             return PolicyProfile(tools, tools)

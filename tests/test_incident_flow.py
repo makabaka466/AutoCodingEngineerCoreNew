@@ -28,6 +28,7 @@ from autocoding_agent.core.models import (
     MessageAttachment,
     RuntimeTurn,
 )
+from autocoding_agent.core.policies import READ_ONLY_GIT_RULES
 from autocoding_agent.core.progress import ProgressPhase
 from autocoding_agent.core.state_machine.models import TaskState
 from autocoding_agent.core.workflow import ResultKind, WorkflowAssessment, read_fingerprint
@@ -341,7 +342,7 @@ def test_unconfirmed_candidate_cannot_authorize_followup_query(
     assert second.status == IncidentStatus.NEEDS_INPUT
     assert second.page is None
     assert database.queries == []
-    assert runtime.turns[1].tools == ["Read", "Glob", "Grep"]
+    assert runtime.turns[1].tools == ["Read", "Glob", "Grep", "Bash"]
     repairs = [event.data.get("repair") for event in second.events]
     assert repairs.count("discard_unconfirmed_legacy_page") == int(legacy_cached)
 
@@ -370,7 +371,7 @@ def test_page_switch_revokes_previous_binding_before_new_investigation(tmp_path:
     second = engine.send(first.session_id, "Now investigate the payment page.")
     assert second.status == IncidentStatus.NEEDS_INPUT
     assert second.page is None
-    assert runtime.turns[2].tools == ["Read", "Glob", "Grep"]
+    assert runtime.turns[2].tools == ["Read", "Glob", "Grep", "Bash"]
     assert engine.get_session(first.session_id).located_page is None
 
 
@@ -449,7 +450,7 @@ def test_location_only_summary_cannot_be_promoted_to_diagnosis_by_router(tmp_pat
     assert second.diagnosis == "A newly inspected code path explains it."
     assert len(runtime.turns) == 3
     assert runtime.turns[1].tools == []
-    assert runtime.turns[2].tools == ["Read", "Glob", "Grep"]
+    assert runtime.turns[2].tools == ["Read", "Glob", "Grep", "Bash"]
     assert "Page-location evidence alone" in runtime.turns[2].user_message
     assert "Guess." not in runtime.turns[2].user_message
     assert any(event.data.get("host_escalated") is True for event in second.events)
@@ -554,7 +555,8 @@ def test_incident_flow_locates_page_queries_data_and_diagnoses(tmp_path: Path) -
     assert runtime.turns[1].user_message.count("<restarted_session_brief>") == 1
     assert "full catalog is intentionally omitted" in runtime.turns[0].system_prompt
     assert "orders(id INTEGER, status TEXT)" not in runtime.turns[0].system_prompt
-    assert len(runtime.turns[0].system_prompt) < 16_000
+    # Bash/DB 工具说明是固定前缀的一部分；仍保持完整调查提示词有界。
+    assert len(runtime.turns[0].system_prompt) < 16_500
     assert store.load(outcome.session_id).database_reference == database_reference
     assert store.load(outcome.session_id).project == "生物"
     assert "selected the knowledge project '生物'" in runtime.turns[0].system_prompt
@@ -869,7 +871,7 @@ def test_completed_follow_up_escalates_without_losing_verified_page(
     assert runtime.turns[2].new_session_id is not None
     assert runtime.turns[2].new_session_id != runtime.turns[0].new_session_id
     assert "<previous_cycle_summary>" in runtime.turns[2].user_message
-    assert runtime.turns[2].tools == ["Read", "Glob", "Grep"]
+    assert runtime.turns[2].tools == ["Read", "Glob", "Grep", "Bash"]
     assert second.page == _page()
     routed = [
         event
@@ -917,10 +919,12 @@ def test_agent_resolves_page_with_host_executed_sql_before_page_is_known(
     assert outcome.status == IncidentStatus.COMPLETED
     assert database.queries == [menu_query]
     assert len(runtime.turns) == 2
-    assert runtime.turns[0].tools == ["Read", "Glob", "Grep"]
-    assert runtime.turns[0].allowed_tools == ["Read", "Glob", "Grep"]
+    assert runtime.turns[0].tools == ["Read", "Glob", "Grep", "Bash"]
+    assert runtime.turns[0].allowed_tools == [
+        "Read", "Glob", "Grep", *READ_ONLY_GIT_RULES,
+    ]
     assert "evidence-led bounded entry investigation" in runtime.turns[0].system_prompt
-    assert runtime.turns[1].tools == ["Read", "Glob", "Grep"]
+    assert runtime.turns[1].tools == ["Read", "Glob", "Grep", "Bash"]
     assert "evidence-led bounded entry investigation" in runtime.turns[1].system_prompt
     assert "Never print SQL as an instruction to the user" in runtime.turns[0].system_prompt
     observation = outcome.query_observations[0]
@@ -1031,10 +1035,10 @@ def test_page_lookup_budget_does_not_consume_business_query_budget(
     assert saved.business_query_rounds == 1
     assert saved.query_repair_rounds == 0
     assert [turn.tools for turn in runtime.turns] == [
-        ["Read", "Glob", "Grep"],
-        ["Read", "Glob", "Grep"],
-        ["Read", "Glob", "Grep"],
-        ["Read", "Glob", "Grep"],
+        ["Read", "Glob", "Grep", "Bash"],
+        ["Read", "Glob", "Grep", "Bash"],
+        ["Read", "Glob", "Grep", "Bash"],
+        ["Read", "Glob", "Grep", "Bash"],
     ]
     assert [item.stage for item in outcome.query_observations] == [
         IncidentQueryStage.PAGE_LOOKUP.value,
@@ -1109,9 +1113,9 @@ def test_incident_flow_restores_verified_page_when_model_omits_it(
     assert '"name": "Order details"' in runtime.turns[1].user_message
     assert saved.query_repair_rounds == 0
     assert [turn.tools for turn in runtime.turns] == [
-        ["Read", "Glob", "Grep"],
-        ["Read", "Glob", "Grep"],
-        ["Read", "Glob", "Grep"],
+        ["Read", "Glob", "Grep", "Bash"],
+        ["Read", "Glob", "Grep", "Bash"],
+        ["Read", "Glob", "Grep", "Bash"],
     ]
     assert [item.stage for item in outcome.query_observations] == [
         IncidentQueryStage.BUSINESS_DATA.value,

@@ -314,7 +314,7 @@ def test_non_page_investigation_completes_and_survives_reload(tmp_path, kind):
     assert outcome.entry.state == "confirmed"
     assert "调查入口" in outcome.message
     assert engine.get_session(outcome.session_id).investigation_entry == outcome.entry
-    assert runtime.turns[0].tools == ["Read", "Glob", "Grep"]
+    assert runtime.turns[0].tools == ["Read", "Glob", "Grep", "Bash"]
     assert len(runtime.turns) == 1  # 不新增独立的入口分类模型调用。
 
 
@@ -624,6 +624,8 @@ def test_database_fact_investigation_uses_bound_evidence(tmp_path, scenario):
     engine.database_access = access
     result = engine.start(context.workspace, f"只查数据库表 {table}", project=context.project)
     assert len(runtime.turns) == len(options[scenario])
+    assert "Bash(ace-db:*)" in runtime.turns[0].allowed_tools
+    assert "ACE_DB_AUDIT" in runtime.turns[0].environment
     if scenario == "environment":
         assert result.status == IncidentStatus.NEEDS_INPUT and not calls
     elif scenario == "repeated":

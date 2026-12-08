@@ -326,14 +326,18 @@ def test_runtime_invocation_uses_workspace_timeout_and_utf8(tmp_path: Path) -> N
         return subprocess.CompletedProcess(command, 0, stdout="not json", stderr="")
 
     runtime = ClaudeCodeRuntime(_settings(tmp_path), runner=runner)
+    turn = _turn(tmp_path)
+    turn.environment = {"ACE_TEST_ENV": "1"}
 
     with pytest.raises(ClaudeCodeError):
-        runtime.run(_turn(tmp_path))
+        runtime.run(turn)
 
-    assert captured["cwd"] == _turn(tmp_path).workspace
+    assert captured["cwd"] == turn.workspace
     assert captured["input"] == "Inspect upload behavior."
     assert captured["timeout"] == 45
     assert captured["encoding"] == "utf-8"
+    assert captured["env"]["PATH"] == os.environ.get("PATH")
+    assert captured["env"]["ACE_TEST_ENV"] == "1"
     if os.name == "nt":
         assert captured["creationflags"] & subprocess.CREATE_NO_WINDOW
         startupinfo = captured["startupinfo"]
@@ -487,7 +491,7 @@ def test_observed_runtime_parses_sanitized_tool_lifecycle(
                         "type": "tool_use",
                         "id": "tool-1",
                         "name": "Bash",
-                        "input": {"command": f"api_key={secret} python -m pytest -q"},
+                        "input": {"command": f"git status --short api_key={secret}"},
                     }
                 ]
             },
@@ -529,8 +533,11 @@ def test_observed_runtime_parses_sanitized_tool_lifecycle(
 
     runtime = ClaudeCodeRuntime(_settings(tmp_path), popen_factory=popen_factory)
     activities = []
+    turn = _turn(tmp_path)
+    turn.tools = ["Read", "Glob", "Grep", "Bash"]
+    turn.allowed_tools = ["Read", "Glob", "Grep", "Bash(git status:*)"]
 
-    result = runtime.run_observed(_turn(tmp_path), "run-1", activities.append)
+    result = runtime.run_observed(turn, "run-1", activities.append)
 
     assert result.runtime_session_id == "runtime-stream"
     assert result.usage.input_tokens == 3
@@ -637,6 +644,74 @@ def test_observed_runtime_blocks_glob_outside_project(tmp_path: Path) -> None:
     assert "超出项目" in activities[-1].data["reason"]
 
 
+def test_search_budget_extends_when_new_search_directions_appear(tmp_path):
+    stream = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": f"search-{i}", "name": "Glob",
+             "input": {"pattern": f"**/Dependency{i}.cs"}} for i in range(11)
+        ]}},
+        {
+            "type": "result", "subtype": "success", "session_id": "runtime-extended",
+            "structured_output": {"status": "completed", "message": "Done."},
+        },
+    ]
+    script = "import sys\n" + "\n".join(
+        f"print({json.dumps(json.dumps(item))}, flush=True)" for item in stream
+    )
+
+    def popen_factory(command, **kwargs):
+        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+    settings = _settings(tmp_path).model_copy(update={
+        "agent_search_budget": 10,
+        "agent_search_hard_limit": 20,
+        "agent_search_extension": 5,
+    })
+    runtime = ClaudeCodeRuntime(settings, popen_factory=popen_factory)
+    activities = []
+
+    result = runtime.run_observed(_turn(tmp_path), "extended-run", activities.append)
+
+    assert result.runtime_session_id == "runtime-extended"
+    calls = [item for item in activities if item.kind == RuntimeEventKind.TOOL_STARTED]
+    assert len(calls) == 11
+    assert calls[-1].data["search_extensions"] == 1
+    assert calls[-1].data["search_limit"] == 15
+
+
+def test_observed_runtime_blocks_bash_outside_allowlist(tmp_path):
+    stream = [
+        {"type": "system", "subtype": "init", "model": "deepseek-test"},
+        {
+            "type": "assistant",
+            "message": {"content": [{
+                "type": "tool_use", "id": "bash-1", "name": "Bash",
+                "input": {"command": "python -m pytest -q"},
+            }]},
+        },
+    ]
+    script = "import sys, time\n" + "\n".join(
+        f"print({json.dumps(json.dumps(item))}, flush=True)" for item in stream
+    ) + "\ntime.sleep(30)"
+
+    def popen_factory(command, **kwargs):
+        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+    runtime = ClaudeCodeRuntime(_settings(tmp_path), popen_factory=popen_factory)
+    turn = _turn(tmp_path)
+    turn.tools = ["Read", "Glob", "Grep", "Bash"]
+    turn.allowed_tools = ["Read", "Glob", "Grep", "Bash(git log:*)"]
+    activities = []
+
+    with pytest.raises(RuntimePolicyBlockedError) as caught:
+        runtime.run_observed(turn, "bash-block", activities.append)
+
+    assert caught.value.policy == "bounded_command"
+    assert caught.value.retryable is True
+    assert activities[-1].kind == RuntimeEventKind.POLICY_BLOCKED
+    assert activities[-1].tool_name == "Bash"
+
+
 def test_observed_budget_allows_fifty_and_preserves_tools_before_block_in_same_message(tmp_path):
     # 一次消息批量发出调用时，第 51 次被拦截仍须保留前 50 次的审计记录。
     stream = {"type": "assistant", "message": {"content": [
@@ -648,7 +723,8 @@ def test_observed_budget_allows_fifty_and_preserves_tools_before_block_in_same_m
     def popen_factory(command, **kwargs):
         return subprocess.Popen([sys.executable, "-c", script], **kwargs)
 
-    runtime = ClaudeCodeRuntime(_settings(tmp_path), popen_factory=popen_factory)
+    settings = _settings(tmp_path).model_copy(update={"agent_search_extension": 0})
+    runtime = ClaudeCodeRuntime(settings, popen_factory=popen_factory)
     activities = []
     with pytest.raises(RuntimePolicyBlockedError) as caught:
         runtime.run_observed(_turn(tmp_path), "budget-run", activities.append)

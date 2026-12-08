@@ -103,6 +103,30 @@ class Settings(BaseSettings):
         le=1_000_000,
         description="单次运行累计工具输出字符上限；达到后保存进展并暂停。",
     )
+    agent_search_budget: int = Field(
+        default=50,
+        ge=10,
+        le=200,
+        description="单轮源码搜索基础额度；有新搜索进展时自动延长。",
+    )
+    agent_search_hard_limit: int = Field(
+        default=100,
+        ge=10,
+        le=500,
+        description="单轮源码搜索的硬上限，自动延长不能超过该值。",
+    )
+    agent_search_extension: int = Field(
+        default=25,
+        ge=5,
+        le=100,
+        description="搜索有进展时每次延长的调用额度。",
+    )
+    agent_model_call_extensions: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="异常只读调查达到模型调用上限后，按证据进展自动延长的次数。",
+    )
     compact_phase_prompts: bool = Field(
         default=True,
         description="按已授权阶段筛选提示词；关闭可回退到完整规则，权限和证据校验不变。",
@@ -130,6 +154,12 @@ class Settings(BaseSettings):
     incident_max_page_query_rounds: int = Field(default=2, ge=1, le=5)
     incident_max_business_query_rounds: int = Field(default=2, ge=1, le=5)
     incident_max_query_repair_rounds: int = Field(default=1, ge=0, le=3)
+    incident_max_live_db_queries: int = Field(
+        default=20,
+        ge=1,
+        le=100,
+        description="异常只读调查中 ace-db 工具允许执行的查询总数上限。",
+    )
     agent_max_replan_rounds: int = Field(default=2, ge=1, le=10)
     runtime_lease_seconds: int = Field(default=30, ge=5, le=3600)
     max_concurrent_tasks: int = Field(

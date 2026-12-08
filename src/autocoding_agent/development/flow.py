@@ -16,6 +16,7 @@ from autocoding_agent.adapters.execution_scheduler import (
 )
 from autocoding_agent.core.artifacts.recorder import ArtifactRecorder
 from autocoding_agent.core.audit.recorder import DecisionRecorder
+from autocoding_agent.core.command_policy import command_policy_repair_prompt
 from autocoding_agent.core.handlers import (
     HandlerContext,
     HandlerRegistry,
@@ -875,11 +876,17 @@ class AgentEngine:
                     and consecutive_search_repair_rounds < MAX_SEARCH_REPAIR_ROUNDS
                 ):
                     consecutive_search_repair_rounds += 1
+                    blocked_command = exc.policy == "bounded_command"
                     session.events.append(
                         AgentEvent(
                             type=EventType.POLICY_REPAIR_REQUESTED,
                             message=(
-                                "Requested one bounded correction after a blocked source search."
+                                "Requested one bounded correction after a blocked Bash command."
+                                if blocked_command
+                                else (
+                                    "Requested one bounded correction after a blocked source "
+                                    "search."
+                                )
                             ),
                             actor="host",
                             command_id=command.id,
@@ -897,15 +904,20 @@ class AgentEngine:
                         ChatMessage(
                             role=MessageRole.SYSTEM,
                             content=(
+                                "ACE blocked one Bash command outside the read-only allowlist and "
+                                "accepted no results; it is asking the Agent to use an allowed "
+                                "read-only command."
+                                if blocked_command else
                                 "ACE blocked one out-of-policy source search and accepted no "
                                 "results; it is asking the Agent to retry with a narrower "
                                 "read-only search."
                             ),
                         )
                     )
-                    pending_message = search_policy_repair_prompt(
-                        exc.operation,
-                        exc.reason,
+                    pending_message = (
+                        command_policy_repair_prompt(exc.reason)
+                        if blocked_command
+                        else search_policy_repair_prompt(exc.operation, exc.reason)
                     )
                     session.updated_at = utc_now()
                     self.sessions.save(session)
@@ -913,7 +925,11 @@ class AgentEngine:
                 if isinstance(exc, RuntimePolicyBlockedError) and mode == AgentMode.INSPECT:
                     return self._pause_at_boundary(
                         session, command,
-                        message=search_policy_pause_message(exc.operation, exc.reason),
+                        message=(
+                            "ACE 拦截了一条不在只读白名单内的命令，已保存任务进展。"
+                            if exc.policy == "bounded_command"
+                            else search_policy_pause_message(exc.operation, exc.reason)
+                        ),
                     )
                 if mode == AgentMode.IMPLEMENT:
                     implementation_audit.record_check(session, command.id, interrupted=True)

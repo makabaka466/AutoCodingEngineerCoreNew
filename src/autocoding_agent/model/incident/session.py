@@ -92,6 +92,10 @@ class IncidentSession(BaseModel):
     page_query_rounds: int = Field(default=0, ge=0)
     business_query_rounds: int = Field(default=0, ge=0)
     query_repair_rounds: int = Field(default=0, ge=0)
+    db_tool_query_calls: int = Field(
+        default=0, ge=0,
+        description="本轮异常通过 ace-db 只读工具执行的成功查询数；用于限制工具查询总量。",
+    )
     cycle_number: int = Field(default=1, ge=1)
     cycle_objective: str | None = None
     task_analysis: TaskAnalysis | None = Field(
