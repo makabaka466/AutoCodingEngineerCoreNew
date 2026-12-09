@@ -331,7 +331,14 @@ Claude 会话 ID，后续使用返回的 `runtime_session_id` 和 `--resume` 恢
 
 本地 `messages` 同时完整保存对话记录，供 UI 展示和其他 Runtime 实现使用。当前
 Claude Code 适配器依靠 `--resume` 延续模型上下文，没有把 `RuntimeTurn.history` 再次拼入
-命令提示词。
+命令提示词；ACE 通过“是否 Resume”和新会话 brief 控制新会话可见的信息，而不是逐条裁剪
+已 Resume 会话内部的工具历史。
+
+阶段边界重置会话时，`session_brief.py` 按对象优先级构建 brief：问题、当前目标、入口、
+直接/根因、未解决问题优先，查询元数据和样本按引用相关性选择；超预算时逐项移除低优先级
+内容并标记 `omitted`，不会对序列化后的 JSON 做字符串截断。历史截图不再阻止重置：宿主
+把图片路径、指纹、模型观察和未解决细节保存到 `image_evidence`，新会话的 brief 列出路径，
+并通过 `--add-dir` 挂载对应附件目录，模型需要视觉细节时重新 `Read` 原图。
 
 `pause()` 只在安全持久化边界暂停；`cancel()` 不重放任何 Runtime。启动组合根会由
 RecoveryManager 扫描非终态任务和未终结 run：孤儿 Inspect 转为 paused，孤儿 Implement/Verify

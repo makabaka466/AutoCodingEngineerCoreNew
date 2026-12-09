@@ -93,6 +93,7 @@ from autocoding_agent.services.incident.entry_review import (
     separate_related_pages,
     validate_decision,
 )
+from autocoding_agent.services.incident.image_evidence import record_image_evidence
 from autocoding_agent.services.incident.model_turn import IncidentModelTurns
 from autocoding_agent.services.incident.queries import IncidentQueries
 from autocoding_agent.services.incident.report import (
@@ -100,8 +101,8 @@ from autocoding_agent.services.incident.report import (
     incident_query_evidence,
 )
 from autocoding_agent.services.incident.session_brief import (
+    image_evidence_brief,
     incident_round_brief,
-    session_has_image_evidence,
 )
 from autocoding_agent.services.incident.tracing import (
     MAX_TRACE_MODEL_FOLLOWUPS,
@@ -828,6 +829,7 @@ class IncidentEngine:
             )
             try:
                 page_repaired = False
+                image_decision = None
                 # 已完成任务的续聊先判断：旧证据足够回答，还是需要重新调查。
                 if continuation_context is not None:
                     route, usage = model_turns.route_followup(
@@ -847,11 +849,12 @@ class IncidentEngine:
                             user_message=user_message, command_id=command.id,
                             run=run, usage=usage, lifecycle=self.runtime_lifecycle,
                         )
-                        if previous_context and not session_has_image_evidence(session):
+                        if previous_context:
                             # 新周期不复用上一轮完整工具历史；用完成摘要重建上下文。
-                            # 含截图的会话保留原 session，避免新会话丢失视觉证据。
+                            # 图片证据单独列出路径，新会话需要时重新 Read 原图。
                             pending_message = (
-                                "<previous_cycle_summary>\n" + previous_context
+                                image_evidence_brief(session)
+                                + "<previous_cycle_summary>\n" + previous_context
                                 + "\n</previous_cycle_summary>\n\n" + pending_message
                             )
                             session.runtime_session_id = None
@@ -880,6 +883,7 @@ class IncidentEngine:
                         allow_compact=not first_investigation_turn,
                     )
                     first_investigation_turn = False
+                    image_decision = decision.model_copy(deep=True)
                     decision, page_repaired = restore_verified_page(session, decision)
                 call_summary, model_message = decision.call_summary, decision.message
                 claim = (public_write_claim(session, decision)
@@ -1158,6 +1162,8 @@ class IncidentEngine:
                 session, entry_review, page_repaired=page_repaired,
                 command_id=command.id, run_id=run.id,
             )
+            if image_decision is not None:
+                record_image_evidence(session, image_decision, images)
 
             self.runtime_lifecycle.finish(
                 session,
@@ -1480,13 +1486,11 @@ class IncidentEngine:
             except QueryStageError as exc:
                 return self._fail(session, str(exc), command)
             # 查询结果已经回灌到 pending_message；下一轮换新会话，避免把本周期
-            # 之前的完整工具历史再次读入。brief 保留入口、trace、查询元数据和样本。
-            # 含截图的会话保留原 session，避免新会话丢失视觉证据。
-            if not session_has_image_evidence(session):
-                session.runtime_session_id = None
-                pending_message = incident_round_brief(
-                    session, reason="query round completed",
-                ) + pending_message
+            # 之前的完整工具历史再次读入。brief 保留入口、trace、查询元数据、样本和图片路径。
+            session.runtime_session_id = None
+            pending_message = incident_round_brief(
+                session, reason="query round completed",
+            ) + pending_message
 
     def _transition_for_decision(
         self,

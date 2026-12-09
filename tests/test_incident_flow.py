@@ -1740,7 +1740,7 @@ def test_query_result_prompt_asks_for_the_answer_before_another_query(tmp_path: 
     assert "answer the user's original question" in runtime.turns[1].user_message
 
 
-def test_incident_query_round_keeps_session_when_image_evidence_exists(
+def test_incident_query_round_resets_session_and_keeps_image_evidence(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace-image-query"
@@ -1788,6 +1788,16 @@ def test_incident_query_round_keeps_session_when_image_evidence_exists(
     )
 
     assert outcome.status == IncidentStatus.COMPLETED
-    assert runtime.turns[1].runtime_session_id == outcome.session_id
-    assert runtime.turns[1].new_session_id is None
-    assert "<restarted_session_brief>" not in runtime.turns[1].user_message
+    assert runtime.turns[1].runtime_session_id is None
+    assert runtime.turns[1].new_session_id is not None
+    assert runtime.turns[1].new_session_id != runtime.turns[0].new_session_id
+    assert "<restarted_session_brief>" in runtime.turns[1].user_message
+    brief = runtime.turns[1].user_message.split(
+        "<restarted_session_brief>\n", 1,
+    )[1].split("\n</restarted_session_brief>", 1)[0]
+    assert json.loads(brief.splitlines()[-1])["images"][0]["path"] == str(image)
+    assert str(attachment_dir) in runtime.turns[1].additional_dirs
+    saved = store.load(outcome.session_id)
+    assert saved.image_evidence
+    assert saved.image_evidence[0].path == str(image)
+    assert saved.image_evidence[0].sha256

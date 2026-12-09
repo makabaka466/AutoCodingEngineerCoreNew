@@ -32,6 +32,7 @@ from autocoding_agent.ports.structured_runtime import (
 from autocoding_agent.services.database.db_toolkit import database_toolkit
 from autocoding_agent.services.database.task_access import TaskDatabaseAccess
 from autocoding_agent.services.incident.db_tool_audit import ingest_db_tool_audit
+from autocoding_agent.services.incident.image_evidence import image_evidence_dirs
 from autocoding_agent.services.incident.prompting import (
     continuation_prompt,
     database_tool_rules,
@@ -126,6 +127,9 @@ class IncidentModelTurns:
             allowed_tools = ["Read", "Glob", "Grep", *READ_ONLY_GIT_RULES]
             if toolkit is not None:
                 allowed_tools.extend(toolkit.allowed_tools)
+            additional_dirs = tuple(dict.fromkeys(
+                (*attachment_dirs, *image_evidence_dirs(session)),
+            ))[:5]
             turn = RuntimeTurn(
                 session_id=session.id,
                 runtime_session_id=previous_runtime_session_id,
@@ -155,7 +159,7 @@ class IncidentModelTurns:
                 tools=list(READ_ONLY_TOOLS),
                 allowed_tools=allowed_tools,
                 capability_dir=str(capability_dir) if capability_dir else None,
-                additional_dirs=attachment_dirs,
+                additional_dirs=list(additional_dirs),
                 attachment_paths=attachment_paths,
                 environment=toolkit.environment if toolkit is not None else {},
             )

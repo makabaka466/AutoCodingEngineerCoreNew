@@ -93,6 +93,12 @@ from autocoding_agent.services.development.prompting import (
 )
 from autocoding_agent.services.development.queries import DevelopmentQueries
 from autocoding_agent.services.investigation.assessment import assessment_progress_text
+from autocoding_agent.services.investigation.attachments import (
+    image_dirs,
+)
+from autocoding_agent.services.investigation.attachments import (
+    image_paths as session_image_paths,
+)
 from autocoding_agent.services.investigation.entry_verification import (
     accept_entry,
     entry_repair_prompt,
@@ -377,15 +383,17 @@ class AgentEngine:
         session.pending_approval = None
         mode = AgentMode.IMPLEMENT if approval.scope == ApprovalScope.MODIFY else AgentMode.VERIFY
         # 写/验证阶段不复用 inspect 的完整工具历史。审批 JSON 与当前任务理解已包含
-        # 目标和约束；新会话避免旧读取结果在每次调用中重复计费。含截图时保留原会话，
-        # 避免新会话丢失视觉证据。
-        has_images = any(
-            attachment.kind == "image"
-            for message in session.messages
-            for attachment in message.attachments
-        )
-        if not has_images:
-            session.runtime_session_id = None
+        # 目标和约束；新会话避免旧读取结果在每次调用中重复计费。历史截图仍按路径挂载，
+        # 模型需要某个视觉细节时自行 Read 原图。
+        session.runtime_session_id = None
+        prior_images = session_image_paths(session)
+        image_note = ""
+        if prior_images:
+            image_note = (
+                "\nPrior screenshots may still be relevant. Re-read them with Read only if a "
+                "visual detail affects the change:\n"
+                + "\n".join(f"- {path}" for path in prior_images)
+            )
         message = (
             f"The user approved the requested {approval.scope.value} scope for this task. "
             "Continue from the reviewed proposal and the current repository state. Execute only "
@@ -393,6 +401,7 @@ class AgentEngine:
             "incompatible API/method changes are needed, stop and propose them for review. "
             "Do not execute data repair SQL.\n"
             + approval.model_dump_json(exclude_none=True)
+            + image_note
         )
         return self._run_command(session, message, mode, command, progress_sink)
 
@@ -747,6 +756,10 @@ class AgentEngine:
         except IncidentAttachmentError as exc:
             return self._fail(session, str(exc), command.id)
         attachment_dirs = tuple(dict.fromkeys(str(Path(item.path).parent) for item in attachments))
+        if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY}:
+            attachment_dirs = tuple(dict.fromkeys(
+                (*attachment_dirs, *image_dirs(session)),
+            ))[:5]
         image_paths = tuple(item.path for item in attachments if item.kind == "image")
         knowledge_context = self._retrieve_knowledge(
             session,

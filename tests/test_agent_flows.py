@@ -31,6 +31,7 @@ from autocoding_agent.core.models import (
     ChangeProposal,
     ChatMessage,
     EventType,
+    MessageAttachment,
     ProposedChange,
     RuntimeResult,
     RuntimeTurn,
@@ -569,6 +570,35 @@ def test_modify_proposal_is_shown_before_implementation_and_survives_approval(
     assert completed.status == AgentStatus.COMPLETED
     assert runtime.turns[1].mode == AgentMode.IMPLEMENT
     assert "exact proposal" in runtime.turns[1].user_message
+
+
+def test_approval_resets_inspect_session_and_keeps_image_paths_for_implement(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    image_dir = tmp_path / "attachments" / "shot"
+    image_dir.mkdir(parents=True)
+    image = image_dir / "incident.png"
+    image.write_bytes(b"validated-image")
+    attachment = MessageAttachment(
+        path=str(image), name=image.name, media_type="image/png",
+        size_bytes=image.stat().st_size,
+    )
+    runtime = ScriptedRuntime(_approval(ApprovalScope.MODIFY), _completed(changed=True))
+    app = _app(tmp_path / "state", runtime)
+
+    pending = app.start(
+        workspace, "Fix the upload consistency bug seen in the screenshot.",
+        attachments=[attachment],
+    )
+    completed = app.approve(pending.session_id)
+
+    assert completed.status == AgentStatus.COMPLETED
+    assert runtime.turns[1].runtime_session_id is None
+    assert runtime.turns[1].new_session_id is not None
+    assert str(image) in runtime.turns[1].user_message
+    assert str(image_dir) in runtime.turns[1].additional_dirs
 
 
 def test_legacy_modify_approval_loads_but_cannot_bypass_proposal_review(

@@ -24,6 +24,7 @@ from autocoding_agent.model.incident.findings import LocatedPage
 from autocoding_agent.model.incident.trace import IncidentTrace
 from autocoding_agent.model.investigation.assessment import TaskAnalysis
 from autocoding_agent.model.investigation.entry import InvestigationEntry
+from autocoding_agent.model.investigation.image import ImageEvidence
 from autocoding_agent.model.knowledge.hermes import HermesSkillObservation
 from autocoding_agent.model.runtime.activity import RuntimeRunRecord
 from autocoding_agent.model.runtime.turn import AgentUsage
@@ -100,6 +101,10 @@ class IncidentSession(BaseModel):
     cycle_objective: str | None = None
     task_analysis: TaskAnalysis | None = Field(
         default=None, description="本周期任务理解与调查计划；随快照保存，不作为审批依据。"
+    )
+    image_evidence: list[ImageEvidence] = Field(
+        default_factory=list,
+        description="截图的可持久化观察与路径；新会话可按路径重新读取原图。",
     )
     cycle_query_observation_start: int = Field(default=0, ge=0)
     cycle_hermes_observation_start: int = Field(default=0, ge=0)
