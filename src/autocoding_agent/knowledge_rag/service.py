@@ -126,6 +126,7 @@ class KnowledgeRAGService:
         *,
         domain: KnowledgeDomain,
         project: str | None = None,
+        projects: list[str] | None = None,
         workspace_id: str | None = None,
         limit: int = 6,
     ) -> KnowledgeRetrievalResult:
@@ -136,24 +137,47 @@ class KnowledgeRAGService:
                 embedding_model=self.embeddings.model_id,
                 simulated=self.embeddings.simulated,
             )
-        if not self.repository.has_indexed_documents(
-            domain=domain.value,
-            project=project,
-            workspace_id=workspace_id,
-        ):
+        indexed_projects = list(dict.fromkeys(projects or []))
+        if indexed_projects:
+            indexed = any(
+                self.repository.has_indexed_documents(
+                    domain=domain.value, project=item, workspace_id=workspace_id,
+                )
+                for item in indexed_projects
+            )
+        else:
+            indexed = self.repository.has_indexed_documents(
+                domain=domain.value, project=project, workspace_id=workspace_id,
+            )
+        if not indexed:
             return KnowledgeRetrievalResult(
                 query=clean_query,
                 embedding_model=self.embeddings.model_id,
                 simulated=self.embeddings.simulated,
             )
         vector = self.embeddings.embed_query(clean_query)
-        dense = self.vectors.search(
-            vector,
-            domain=domain,
-            project=project,
-            workspace_id=workspace_id,
-            limit=20,
-        )
+        if indexed_projects:
+            merged = {}
+            for item in indexed_projects:
+                for match in self.vectors.search(
+                    vector,
+                    domain=domain,
+                    project=item,
+                    workspace_id=workspace_id,
+                    limit=20,
+                ):
+                    current = merged.get(match.chunk_id)
+                    if current is None or match.rank < current.rank:
+                        merged[match.chunk_id] = match
+            dense = sorted(merged.values(), key=lambda item: item.rank)[:20]
+        else:
+            dense = self.vectors.search(
+                vector,
+                domain=domain,
+                project=project,
+                workspace_id=workspace_id,
+                limit=20,
+            )
         lexical_ids = self.repository.keyword_search(clean_query, limit=20)
         all_ids = list(
             dict.fromkeys([*(item.chunk_id for item in dense), *lexical_ids])
@@ -172,7 +196,7 @@ class KnowledgeRAGService:
             if (
                 chunk is None
                 or chunk.document_id not in indexed_documents
-                or not _matches(chunk, domain, project, workspace_id)
+                or not _matches(chunk, domain, project, workspace_id, indexed_projects)
             ):
                 continue
             score = 0.0
@@ -383,11 +407,14 @@ def workspace_id_for(workspace: str | Path) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-def _matches(chunk, domain, project, workspace_id) -> bool:
+def _matches(chunk, domain, project, workspace_id, projects=None) -> bool:
     if chunk.domain not in {domain, KnowledgeDomain.GENERAL}:
         return False
-    if project and chunk.project not in {None, project}:
+    if projects:
+        if chunk.project is not None and chunk.project not in projects:
+            return False
+    elif project and chunk.project not in {None, project}:
         return False
-    if project is None and chunk.project is not None:
+    elif project is None and chunk.project is not None:
         return False
     return not workspace_id or chunk.workspace_id in {None, workspace_id}

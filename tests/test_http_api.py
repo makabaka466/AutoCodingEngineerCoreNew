@@ -127,6 +127,104 @@ def test_http_auth_scope_and_input_boundaries(configured):
     assert "/v1/tasks/{task_id}/messages" in client.get("/openapi.json").json()["paths"]
 
 
+def test_incident_area_scopes_roots_and_preferred_to_user(tmp_path):
+    first_workspace = tmp_path / "first"
+    second_workspace = tmp_path / "second"
+    first_workspace.mkdir()
+    second_workspace.mkdir()
+    config = ServerConfig.model_validate({
+        "data_dir": str(tmp_path / "data"),
+        "projects": {"demo": {"workspace": str(first_workspace)},
+                     "private": {"workspace": str(second_workspace)}},
+        "areas": {"vehicle": ["demo", "private"]},
+        "users": {"alice": {"token": TOKEN, "projects": ["demo"]},
+                  "bob": {"token": OTHER_TOKEN, "projects": ["demo", "private"]}},
+    })
+    client = TestClient(create_app(config))
+
+    response = client.post("/v1/tasks", headers=headers(), json={
+        "workflow": "incident", "area_id": "vehicle", "message": "数据不对",
+    })
+    assert response.status_code == 202, response.text
+    task = client.get(f"/v1/tasks/{response.json()['task_id']}", headers=headers()).json()
+    assert task["project_id"] == "demo"
+
+    job = QueueStore(config.data_dir).claim()
+    assert job["payload"]["preferred_project_ids"] == []
+    assert job["payload"]["candidate_project_ids"] == ["demo"]
+    assert job["payload"]["authorized_roots"] == [str(first_workspace.resolve())]
+    assert job["payload"]["project_roots"] == {"demo": str(first_workspace.resolve())}
+
+    primary = client.post("/v1/tasks", headers=headers(key="request-5", token=OTHER_TOKEN), json={
+        "workflow": "incident", "area_id": "vehicle",
+        "project_id": "private", "message": "数据不对",
+    })
+    assert primary.status_code == 202, primary.text
+    selected = QueueStore(config.data_dir).claim()
+    assert selected["payload"]["candidate_project_ids"] == ["private", "demo"]
+    assert selected["payload"]["authorized_roots"] == [
+        str(second_workspace.resolve()), str(first_workspace.resolve()),
+    ]
+
+    blocked = client.post("/v1/tasks", headers=headers(key="request-2"), json={
+        "workflow": "incident", "area_id": "vehicle",
+        "preferred_project_ids": ["private"], "message": "数据不对",
+    })
+    assert blocked.status_code == 403
+
+    missing = client.post("/v1/tasks", headers=headers(key="request-3"), json={
+        "workflow": "incident", "area_id": "missing", "message": "数据不对",
+    })
+    assert missing.status_code == 422
+
+    development = client.post("/v1/tasks", headers=headers(key="request-4"), json={
+        "workflow": "development", "area_id": "vehicle", "message": "改代码",
+    })
+    assert development.status_code == 422
+
+    # 调用人有权访问的区域外项目路径不应在创建阶段被误拦；扩展仍由引擎按线索执行。
+    cross = client.post(
+        "/v1/tasks", headers=headers(key="request-6", token=OTHER_TOKEN), json={
+            "workflow": "incident", "area_id": "vehicle",
+            "message": f"请检查 {second_workspace / 'Order.cs'} 的状态",
+        },
+    )
+    assert cross.status_code == 202, cross.text
+
+    forbidden = client.post("/v1/tasks", headers=headers(key="request-7"), json={
+        "workflow": "incident", "area_id": "vehicle",
+        "message": f"请检查 {second_workspace / 'Order.cs'} 的状态",
+    })
+    assert forbidden.status_code == 422
+
+
+def test_worker_area_scope_only_narrows_existing_authorization(tmp_path):
+    first_workspace = tmp_path / "first"
+    second_workspace = tmp_path / "second"
+    first_workspace.mkdir()
+    second_workspace.mkdir()
+    config = ServerConfig.model_validate({
+        "data_dir": str(tmp_path / "data"),
+        "projects": {"demo": {"workspace": str(first_workspace)},
+                     "private": {"workspace": str(second_workspace)}},
+        "areas": {"vehicle": ["demo", "private"]},
+        "users": {"alice": {"token": TOKEN, "projects": ["demo"]}},
+    })
+    worker = Worker(config, {})
+    task = {"owner": "alice", "project_id": "demo"}
+
+    roots, candidates, preferred, project_roots = worker._area_scope(task, {
+        "candidate_project_ids": ["demo", "private"],
+        "authorized_roots": [str(first_workspace), str(second_workspace)],
+        "preferred_project_ids": ["private"],
+    }, "vehicle")
+
+    assert candidates == ["demo"]
+    assert roots == [str(first_workspace.resolve())]
+    assert preferred == []
+    assert project_roots == {"demo": str(first_workspace.resolve())}
+
+
 def test_task_and_job_are_owned_even_with_shared_project(configured):
     client = TestClient(create_app(configured))
     job = create(client)

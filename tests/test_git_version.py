@@ -128,3 +128,21 @@ def test_reviewed_local_commit_can_retry_push(repositories):
         service.publish("different summary", pending["fingerprint"])
     result = service.publish("add new file", pending["fingerprint"])
     assert result["commit"] == git(remote, "rev-parse", "refs/heads/main")
+
+
+def test_publish_can_be_limited_to_approved_task_files(repositories):
+    _, second, remote = repositories
+    service = GitVersionService(GitTarget(second, str(remote), "main"))
+    (second / "new.txt").write_text("new", encoding="utf-8")
+    (second / "other.txt").write_text("other", encoding="utf-8")
+    preview = service.preview()
+    assert set(preview["files"]) == {"new.txt", "other.txt"}
+
+    with pytest.raises(GitVersionError, match="未审阅"):
+        service.publish("add file", preview["fingerprint"], files=["missing.txt"])
+
+    result = service.publish("add file", preview["fingerprint"], files=["new.txt"])
+    assert result["commit"] == git(second, "rev-parse", "HEAD")
+    committed = git(second, "show", "--name-only", "--format=", "HEAD").splitlines()
+    assert committed == ["new.txt"]
+    assert git(second, "status", "--porcelain").strip() == "?? other.txt"

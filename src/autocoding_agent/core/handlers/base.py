@@ -25,6 +25,8 @@ class HandlerContext:
     system_prompt: str
     capability_dir: str | None
     additional_dirs: tuple[str, ...] = ()
+    workspace_roots: tuple[str, ...] = ()
+    root_projects: dict[str, str] | None = None
     run_id: str | None = None
     runtime_event_sink: Callable[[RuntimeActivity], None] | None = None
     attachment_paths: tuple[str, ...] = ()
@@ -63,6 +65,8 @@ class StateHandler:
             permission_mode=profile.permission_mode,
             capability_dir=context.capability_dir,
             additional_dirs=list(context.additional_dirs),
+            workspace_roots=list(context.workspace_roots),
+            root_projects=dict(context.root_projects or {}),
             attachment_paths=list(context.attachment_paths),
         )
         result = invoke_model(

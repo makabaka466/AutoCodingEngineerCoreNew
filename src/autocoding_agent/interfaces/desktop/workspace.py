@@ -67,12 +67,16 @@ from autocoding_agent.incident_attachments import (
 from autocoding_agent.interfaces.analysis_trace import AnalysisTrace, group_conversation_turns
 from autocoding_agent.interfaces.attachment_preview import TILE_WIDTH, AttachmentTile
 from autocoding_agent.interfaces.chat_transcript import ChatTranscript, insert_markdown
+from autocoding_agent.interfaces.desktop.area_editor import AreaEditorDialog
 from autocoding_agent.interfaces.desktop.composer import MessageComposer
 from autocoding_agent.interfaces.desktop.conversations import ConversationPages
 from autocoding_agent.interfaces.desktop.review_panel import ReviewPanels
 from autocoding_agent.interfaces.desktop.transcript_panel import TranscriptPanel
 from autocoding_agent.interfaces.desktop.widgets import (
     GlassPanel,
+    ProjectPicker,
+    ProjectPickerRow,
+    ProjectPickerState,
     RoundedButton,
     _fit_sidebar_title,
     action_button,
@@ -105,6 +109,7 @@ from autocoding_agent.workflow_controller import (
     workflow_actions,
 )
 from autocoding_agent.workspace_config import (
+    WorkspaceConfigError,
     WorkspaceConfigService,
     WorkspaceConfigState,
 )
@@ -184,6 +189,10 @@ STATUS_SURFACES: dict[AgentStatus | IncidentStatus | None, tuple[str, str]] = {
 class FlowKind(StrEnum):
     DEVELOPMENT = "development"
     INCIDENT = "incident"
+
+
+AREA_AUTO_LABEL = "自动（不选区域）"
+PROJECT_AUTO_KEY = "__project_auto__"
 
 
 
@@ -346,6 +355,17 @@ class DesktopClient:
         )
         self.workspace_service.knowledge = self.knowledge_service
         self.projects = self.workspace_service.list_projects()
+        self.areas = self._load_areas()
+        self._flow_areas: dict[FlowKind, str] = {
+            FlowKind.DEVELOPMENT: "",
+            FlowKind.INCIDENT: "",
+        }
+        self._flow_preferred: dict[FlowKind, list[str]] = {
+            FlowKind.DEVELOPMENT: [],
+            FlowKind.INCIDENT: [],
+        }
+        self._area_editor: AreaEditorDialog | None = None
+        self._project_picker: ProjectPicker | None = None
         self.attachment_store = attachment_store or IncidentAttachmentStore()
         self.embedding_service = embedding_service or EmbeddingSetupService()
         self.rag_service = rag_service
@@ -445,6 +465,7 @@ class DesktopClient:
         )
         self.project_var = tk.StringVar()
         self.project_path_var = tk.StringVar()
+        self.area_var = tk.StringVar(value=AREA_AUTO_LABEL)
         self.attachment_status_var = tk.StringVar()
         self.status_var = tk.StringVar(value="就绪")
         self.activity_var = tk.StringVar(value="等待新任务")
@@ -568,18 +589,21 @@ class DesktopClient:
         self.project_row = tk.Frame(sidebar, bg=COLORS["sidebar"])
         self.project_row.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 12))
         self.project_row.grid_columnconfigure(0, weight=1)
-        tk.Label(self.project_row, text="项目", bg=COLORS["sidebar"], fg=COLORS["muted"],
-                 font=("Microsoft YaHei UI", 9)).grid(row=0, sticky="w", pady=(0, 6))
-        self.project_combo = RoundedButton(
-            self.project_row, "", self._show_project_menu, foreground=COLORS["text"],
+        self.area_label = tk.Label(
+            self.project_row, text="区域", bg=COLORS["sidebar"], fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.area_label.grid(row=0, sticky="w", pady=(0, 6))
+        self.area_combo = RoundedButton(
+            self.project_row, AREA_AUTO_LABEL, self._show_area_menu, foreground=COLORS["text"],
             background="#FFFFFF", active_background="#F5F6F8", anchor="w",
             outline="#BCC0C5", dropdown=True,
         )
-        self.project_combo.grid(row=1, column=0, sticky="ew")
-        self.project_combo.bind("<Down>", lambda _: self.project_combo.invoke())
-        Tooltip(self.project_combo, self.project_path_var)
-        self.project_var.trace_add(
-            "write", lambda *_: self.project_combo.configure(text=self.project_var.get()),
+        self.area_combo.grid(row=1, column=0, sticky="ew")
+        self.area_combo.bind("<Down>", lambda _: self.area_combo.invoke())
+        Tooltip(self.area_combo, "区域决定对话历史；切换区域需要新建或切换对话")
+        self.area_var.trace_add(
+            "write", lambda *_: self.area_combo.configure(text=self.area_var.get()),
         )
         self.new_task_button = RoundedButton(
             sidebar, "新建对话", self._new_task, background="#FCFCFD", foreground=COLORS["text"],
@@ -744,6 +768,8 @@ class DesktopClient:
             clear_attachments=self._clear_pending_attachments, show_context=self._show_context_menu,
             open_model=lambda: self._open_system_settings("model"), send=self._send_message,
             stop=self._request_stop, sync_git=self._sync_git, publish_git=self._publish_git,
+            open_projects=self._open_project_picker,
+            leave_projects=self._schedule_project_picker_close,
         )
         self.attachment_frame = composer.attachment_frame
         self.attachment_tiles = composer.attachment_tiles
@@ -758,6 +784,7 @@ class DesktopClient:
         self.trace_hint = composer.trace_hint
         self.incident_details_button = composer.incident_details_button
         self.model_shortcut = composer.model_shortcut
+        self.project_chip = composer.project_chip
         self.prompt_input = composer.prompt_input
         self.prompt_placeholder = composer.prompt_placeholder
         self.remediation_button = composer.remediation_button
@@ -1293,10 +1320,10 @@ class DesktopClient:
         return f"pending:{id(self)}" if self._pending_history_title else None
 
     def _history_scope(self):
-        return self.flow, self._flow_projects[self.flow]
+        return self.flow, self._flow_areas[self.flow]
 
     def _update_open_histories(self, session=None) -> None:
-        """将本轮的临时行或刚取得的正式快照同步给同项目的会话页。"""
+        """将本轮的临时行或刚取得的正式快照同步给同区域的会话页。"""
         summary = SessionSummary.from_session(session) if session is not None else None
         for page in self._conversations.in_scope(self._history_scope()):
             if summary is not None:
@@ -1422,6 +1449,7 @@ class DesktopClient:
         )
         self.new_task_button.configure(text="新建开发任务" if is_development else "新建异常诊断")
         self.prompt_placeholder.configure(text=self._default_prompt_placeholder_text())
+        self._refresh_area_options()
         self._refresh_project_options()
 
     def _reset_progress_display(self) -> None:
@@ -1451,54 +1479,302 @@ class DesktopClient:
             else KnowledgeDomain.INCIDENT
         )
 
+    def _load_areas(self) -> list:
+        try:
+            return self.workspace_service.list_areas()
+        except WorkspaceConfigError:
+            return []
+
     def _refresh_project_options(self) -> None:
         self.projects = self.workspace_service.list_projects()
-        selected_id = self._flow_projects[self.flow]
-        project = next((p for p in self.projects if p.id == selected_id), None)
-        if project is None and self.projects:
-            project = self.projects[0]
+        area_id = self._flow_areas[self.flow]
+        candidates = self._area_candidates(area_id) if area_id else self.projects
+        if self.flow == FlowKind.INCIDENT and area_id:
+            # 异常流程在区域内调查多个项目，主项目由优先顺序决定。
+            preferred = self._flow_preferred[self.flow]
+            project = next(
+                (item for item in candidates if item.id in preferred),
+                candidates[0] if candidates else None,
+            )
+        else:
+            project = next(
+                (item for item in candidates if item.id == self._flow_projects[self.flow]), None,
+            )
+            if project is None and candidates:
+                project = candidates[0]
+        session = self._current_session()
+        if isinstance(session, (AgentSession, IncidentSession)) and session.project:
+            project = next(
+                (item for item in self.projects if item.id == session.project), project,
+            )
         self.project_var.set(project.name if project else "")
         self._flow_projects[self.flow] = project.id if project else ""
         self._refresh_project_path()
         if hasattr(self, "knowledge_health_label"):
             self._refresh_overview()
+        self._refresh_project_chip()
 
-    def _show_project_menu(self) -> None:
-        menu = PopupMenu(self.project_combo, width=self.project_combo.winfo_width())
-        for project in self.projects:
-            menu.add_item(project.name, lambda name=project.name: self._on_project_selected(name),
-                          selected=project.id == self._flow_projects[self.flow])
+    def _current_area(self):
+        area_id = self._flow_areas[self.flow]
+        return next((area for area in self.areas if area.id == area_id), None)
+
+    def _area_candidates(self, area_id: str | None = None) -> list:
+        area_id = area_id or self._flow_areas[self.flow]
+        if not area_id:
+            return []
+        try:
+            return self.workspace_service.available_area_projects(area_id)
+        except (WorkspaceConfigError, ValueError):
+            return []
+
+    def _primary_area_project(self):
+        candidates = self._area_candidates()
+        if not candidates:
+            return None
+        by_id = {project.id: project for project in candidates}
+        for project_id in self._flow_preferred[self.flow]:
+            if project_id in by_id:
+                return by_id[project_id]
+        return candidates[0]
+
+    def _refresh_area_options(self) -> None:
+        self.areas = self._load_areas()
+        area = self._current_area()
+        if area is None:
+            self._flow_areas[self.flow] = ""
+            self.area_var.set(AREA_AUTO_LABEL)
+        else:
+            self.area_var.set(area.name)
+        self._refresh_project_chip()
+
+    def _show_area_menu(self) -> None:
+        if self.session_id is not None or self._busy:
+            self.status_var.set("当前会话已锁定区域；可切换历史会话或新建对话后切换。")
+            self.area_var.set(self._current_area().name if self._current_area()
+                              else AREA_AUTO_LABEL)
+            return
+        menu = PopupMenu(self.area_combo, width=self.area_combo.winfo_width())
+        menu.add_item(
+            AREA_AUTO_LABEL, lambda: self._on_area_selected(""),
+            selected=not self._flow_areas[self.flow],
+        )
+        for area in self.areas:
+            menu.add_item(
+                area.name, lambda name=area.name: self._on_area_selected(name),
+                selected=area.id == self._flow_areas[self.flow],
+            )
         menu.show()
 
-    def _on_project_selected(self, selection=None) -> None:
-        if isinstance(selection, str):
-            self.project_var.set(selection)
-        project = next((p for p in self.projects if p.name == self.project_var.get()), None)
-        if project is None or project.id == self._flow_projects[self.flow]:
+    def _on_area_selected(self, selection: str) -> None:
+        area = next((item for item in self.areas if item.name == selection), None)
+        area_id = area.id if area is not None else ""
+        if area_id == self._flow_areas[self.flow]:
             return
-        if self._conversation_in_use():
-            # 项目选择是导航，不改写原会话的项目或正在执行的应用实例。
-            previous = next((p for p in self.projects
-                             if p.id == self._flow_projects[self.flow]), None)
-            self.project_var.set(previous.name if previous else "")
-            self._open_task_window(project_id=project.id)
-            return
-        self._flow_projects[self.flow] = project.id
+        self._flow_areas[self.flow] = area_id
+        self._flow_preferred[self.flow] = []
+        self._flow_projects[self.flow] = ""
         self.session_id = None
         self._flow_session_ids[self.flow] = None
-        self._hide_approval()
-        self._clear_pending_attachments()
-        self.prompt_input.delete("1.0", "end")
-        self._reset_progress_display()
-        self._refresh_project_path()
+        self._refresh_area_options()
+        self._refresh_project_options()
         self._load_recent_sessions()
-        self._render_welcome()
+        if area_id and self._primary_area_project() is None:
+            self.status_var.set("所选区域没有可用的项目目录，请先在系统配置的项目维护中检查路径。")
         self._sync_controls()
+
+    def _open_area_editor(self, parent: tk.Misc | None = None) -> None:
+        if self._area_editor is not None and self._area_editor.window.winfo_exists():
+            self._area_editor.window.lift()
+            self._area_editor.window.focus_force()
+            return
+        try:
+            catalog = DataSourceService(self.sqlserver_service.settings).load()
+            sources_by_project = {
+                project_id: set(binding.source_ids)
+                for project_id, binding in catalog.projects.items()
+            }
+        except Exception:
+            sources_by_project = {}
+        self._area_editor = AreaEditorDialog(
+            parent or self.root, self.workspace_service, self.projects,
+            on_saved=self._on_areas_changed,
+            sources_by_project=sources_by_project,
+            affected_tasks=self._area_affected_tasks,
+        )
+
+    def _area_affected_tasks(self, area_id: str, project_ids: set[str]) -> int:
+        """解绑前统计引用这些项目的诊断/开发会话数量。"""
+        total = 0
+        for application in (self.application, self.incident_application):
+            if application is None:
+                continue
+            list_sessions = getattr(application, "list_sessions", None)
+            if list_sessions is None:
+                continue
+            try:
+                sessions = list_sessions()
+            except Exception:
+                continue
+            total += sum(
+                1 for session in sessions
+                if getattr(session, "area_id", None) == area_id
+                and project_ids & set(getattr(session, "project_roots", {}) or {})
+            )
+        return total
+
+    def _on_areas_changed(self) -> None:
+        self.areas = self._load_areas()
+        self._refresh_area_options()
+        self._refresh_project_options()
+        self._sync_controls()
+        if (self._settings_dialog is not None
+                and self._settings_dialog.window.winfo_exists()):
+            self._settings_dialog.refresh_areas()
+
+    def _current_session(self) -> AgentSession | IncidentSession | None:
+        session = self._displayed_session
+        if session is not None and session.id != self.session_id:
+            return None
+        return session
+
+    def _project_multi_select(self, session=None) -> bool:
+        if isinstance(session, IncidentSession):
+            return bool(session.area_id)
+        if isinstance(session, AgentSession):
+            return False
+        return self.flow == FlowKind.INCIDENT and bool(self._flow_areas[self.flow])
+
+    def _project_candidates(self) -> list:
+        area = self._current_area()
+        return self._area_candidates(area.id) if area is not None else self.projects
+
+    def _project_picker_state(self) -> ProjectPickerState:
+        area = self._current_area()
+        session = self._current_session()
+        locked = self.session_id is not None or self._busy
+        multi = self._project_multi_select(session)
+        candidates = self._project_candidates()
+        candidate_ids = {item.id for item in candidates}
+        if isinstance(session, (AgentSession, IncidentSession)):
+            primary = session.project or ""
+            preferred = (
+                [item for item in session.preferred_project_ids if item in candidate_ids]
+                if multi else ([primary] if primary in candidate_ids else [])
+            )
+        else:
+            primary = self._flow_projects[self.flow]
+            preferred = (
+                [item for item in self._flow_preferred[self.flow] if item in candidate_ids]
+                if multi else ([primary] if primary in candidate_ids else [])
+            )
+        rows: list[ProjectPickerRow] = []
+        if multi:
+            rows.append(ProjectPickerRow(
+                PROJECT_AUTO_KEY, "自动（按区域优先级选择）", "", not preferred, "radio",
+                not locked,
+            ))
+        for project in candidates:
+            checked = project.id in preferred if multi else project.id == primary
+            rows.append(ProjectPickerRow(
+                project.id, project.name, Path(project.path).name, checked,
+                "check" if multi else "radio", not locked,
+            ))
+        if locked and isinstance(session, IncidentSession) and session.area_id:
+            footer = self._session_scope_summary(session)
+        elif locked:
+            footer = "本会话已锁定项目；切换历史会话或新建对话后可修改。"
+        elif multi:
+            footer = f"已优先选择 {len(preferred)} / {len(candidates)} 个项目"
+        elif not candidates:
+            footer = "尚未配置项目，请在系统配置 › 项目维护中新增。"
+        else:
+            footer = "一次任务只使用一个项目。"
+        title = f"项目范围 · {area.name}" if area is not None else "项目范围 · 全部项目"
+        return ProjectPickerState(title=title, rows=rows, footer=footer, read_only=locked)
+
+    def _open_project_picker(self, pinned: bool) -> None:
+        chip = getattr(self, "project_chip", None)
+        if chip is None:
+            return
+        if (pinned and self._project_picker is not None
+                and self._project_picker.visible and self._project_picker.pinned):
+            self._project_picker.hide()
+            return
+        if self._project_picker is None:
+            self._project_picker = ProjectPicker(
+                self.root,
+                provide=self._project_picker_state,
+                on_toggle=self._toggle_project,
+            )
+        self._project_picker.show(chip, pinned=pinned)
+
+    def _schedule_project_picker_close(self) -> None:
+        if self._project_picker is not None:
+            self._project_picker.schedule_close()
+
+    def _toggle_project(self, key: str) -> None:
+        state = self._project_picker_state()
+        if state.read_only:
+            return
+        row = next((item for item in state.rows if item.key == key), None)
+        if row is None:
+            return
+        if key == PROJECT_AUTO_KEY:
+            self._flow_preferred[self.flow] = []
+        elif self._project_multi_select():
+            selected = {item for item in self._flow_preferred[self.flow] if item != key}
+            if not row.checked:
+                selected.add(key)
+            order = {
+                project.id: index
+                for index, project in enumerate(self._project_candidates())
+            }
+            self._flow_preferred[self.flow] = sorted(
+                selected, key=lambda project_id: order.get(project_id, len(order)),
+            )
+        else:
+            self._flow_projects[self.flow] = key
+            self._flow_preferred[self.flow] = []
+        self._refresh_project_options()
+        self._sync_controls()
+
+    def _refresh_project_chip(self) -> None:
+        chip = getattr(self, "project_chip", None)
+        if chip is None:
+            return
+        session = self._current_session()
+        locked = self.session_id is not None or self._busy
+        multi = self._project_multi_select(session)
+        names = {project.id: project.name for project in self.projects}
+        if isinstance(session, (AgentSession, IncidentSession)):
+            primary = session.project or ""
+            preferred = (
+                list(session.preferred_project_ids)
+                if multi else ([primary] if primary else [])
+            )
+        else:
+            primary = self._flow_projects[self.flow]
+            preferred = (
+                list(self._flow_preferred[self.flow])
+                if multi else ([primary] if primary else [])
+            )
+        if multi:
+            selected = [names.get(item, item) for item in preferred]
+            if not selected:
+                summary = "项目 · 自动"
+            elif len(selected) <= 2:
+                summary = "项目 · " + "、".join(selected)
+            else:
+                summary = f"项目 · {'、'.join(selected[:2])} +{len(selected) - 2}"
+        else:
+            summary = "项目 · " + (names.get(primary) or "未选择")
+        chip.set_summary(summary)
+        chip.set_state("locked" if locked else "normal")
 
     def _refresh_project_path(self) -> None:
         project = next((p for p in self.projects if p.name == self.project_var.get()), None)
         if project is None:
-            self.project_path_var.set("请先在项目维护中新增项目")
+            self.project_path_var.set("请先在系统配置的项目维护中新增项目")
             return
         path = self.knowledge_service.branch_path(self._knowledge_domain(), project.id)
         self.project_path_var.set(self.knowledge_service.relative_path(path))
@@ -1506,13 +1782,26 @@ class DesktopClient:
             self.workspace_var.set(project.path)
 
     def _restore_session_project(self, session: AgentSession | IncidentSession) -> None:
+        area_id = getattr(session, "area_id", None) or ""
+        self._flow_areas[self.flow] = area_id
+        self._flow_preferred[self.flow] = list(
+            getattr(session, "preferred_project_ids", []) or []
+        )
+        self._refresh_area_options()
         project = next(
             (p for p in self.projects if p.owns(session.project, session.workspace)), None,
         )
-        self.project_var.set(project.name if project else "")
+        if project is None:
+            project = next((p for p in self.projects if p.id == session.project), None)
         self._flow_projects[self.flow] = project.id if project else ""
-        self._refresh_project_path()
+        self.project_var.set(project.name if project else "")
+        self._refresh_project_options()
+        if project is not None:
+            self._flow_projects[self.flow] = project.id
+            self.project_var.set(project.name)
+            self._refresh_project_path()
         self.workspace_var.set(session.workspace)
+        self._refresh_project_chip()
 
     def _active_application(self) -> AgentApplication | IncidentApplication:
         if self.flow == FlowKind.DEVELOPMENT:
@@ -1959,18 +2248,18 @@ class DesktopClient:
         self._history_generation += 1
         self._history_updates = {} if background else None
         application = self._active_application()
-        project_id = self._flow_projects[self.flow]
-        project = next((p for p in self.projects if p.id == project_id), None)
+        area_id = self._flow_areas[self.flow]
 
         def project_rows():
-            if project is None:
+            list_sessions = getattr(application, "list_sessions", None)
+            if list_sessions is None:
                 return []
-            query = getattr(application, "list_project_history", None)
-            if query is not None:
-                return query(project)
-            # 兼容仍只提供 list_sessions 的注入式客户端。
-            return [SessionSummary.from_session(s) for s in application.list_sessions()
-                    if project.owns(s.project, s.workspace)]
+            sessions = [
+                item for item in list_sessions()
+                if (getattr(item, "area_id", None) or "") == area_id
+            ]
+            sessions.sort(key=lambda item: item.updated_at, reverse=True)
+            return [SessionSummary.from_session(item) for item in sessions]
 
         if background:
             generation = self._history_generation
@@ -2157,6 +2446,8 @@ class DesktopClient:
             child._active_incident_database_reference = self._active_incident_database_reference
         child.flow = selected_flow
         child._flow_projects = dict(self._flow_projects)
+        child._flow_areas = dict(self._flow_areas)
+        child._flow_preferred = {key: list(value) for key, value in self._flow_preferred.items()}
         if project_id is not None:
             child._flow_projects[selected_flow] = project_id
         if session is not None:
@@ -2199,6 +2490,9 @@ class DesktopClient:
             on_workspace_saved=self._apply_workspace_configuration,
             on_datasources_changed=self._refresh_overview,
             on_knowledge_changed=self._refresh_project_options,
+            on_manage_areas=lambda: self._open_area_editor(
+                parent=self._settings_dialog.window if self._settings_dialog else None,
+            ),
         )
 
     def _apply_workspace_configuration(self, state: WorkspaceConfigState) -> None:
@@ -2391,20 +2685,42 @@ class DesktopClient:
                     self.prompt_input.delete("1.0", "end")
                 return
 
+        area_id = self._flow_areas[self.flow]
+        preferred_project_ids: list[str] = []
         if self.session_id is None:
             try:
-                project_config = next(
-                    (p for p in self.workspace_service.list_projects()
-                     if p.id == self._flow_projects[self.flow]), None,
-                )
+                if area_id:
+                    candidates = self._area_candidates(area_id)
+                    candidate_ids = {item.id for item in candidates}
+                    project_config = next(
+                        (item for item in candidates
+                         if item.id == self._flow_projects[self.flow]), None,
+                    ) or self._primary_area_project()
+                    if self.flow == FlowKind.INCIDENT:
+                        preferred_project_ids = [
+                            project_id for project_id in self._flow_preferred[self.flow]
+                            if project_id in candidate_ids
+                        ]
+                else:
+                    project_config = next(
+                        (p for p in self.workspace_service.list_projects()
+                         if p.id == self._flow_projects[self.flow]), None,
+                    )
             except Exception as exc:
                 self.status_var.set(f"读取项目配置失败：{exc}")
                 return
             if project_config is None:
-                self.status_var.set("请先选择项目，或在项目维护中新增项目。")
+                self.status_var.set(
+                    "所选区域没有可用的项目目录。" if area_id
+                    else "请先选择项目，或在系统配置的项目维护中新增项目。"
+                )
                 return
             project = project_config.id
             workspace = project_config.path
+            validation_roots = (
+                [item.path for item in self._area_candidates(area_id)]
+                if area_id else workspace
+            )
             self.workspace_var.set(workspace)
             path = Path(workspace).expanduser()
             if not path.is_dir():
@@ -2415,8 +2731,13 @@ class DesktopClient:
             if session is None or session.id != self.session_id:
                 session = self._active_application().get_session(self.session_id)
             workspace = session.workspace
+            validation_roots = (
+                session.authorized_roots
+                if isinstance(session, IncidentSession) and session.authorized_roots
+                else workspace
+            )
         try:
-            validate_user_source_paths(workspace, message)
+            validate_user_source_paths(validation_roots, message)
         except ValueError as exc:
             self.status_var.set(str(exc))
             return
@@ -2430,6 +2751,7 @@ class DesktopClient:
                         message,
                         project,
                         **({"attachments": attachments} if attachments else {}),
+                        **({"area_id": area_id} if area_id else {}),
                         progress_sink=self._queue_progress,
                     )
 
@@ -2438,14 +2760,17 @@ class DesktopClient:
 
                 def operation() -> AgentOutcome | IncidentOutcome:
                     application = self._incident_application_for_database(database_reference)
-                    return application.start(
-                        path,
-                        message,
-                        None,
-                        project=project,
-                        attachments=attachments,
-                        progress_sink=self._queue_progress,
-                    )
+                    start_args = {
+                        "project": project,
+                        "attachments": attachments,
+                        "progress_sink": self._queue_progress,
+                    }
+                    if area_id:
+                        start_args.update(
+                            area_id=area_id,
+                            preferred_project_ids=preferred_project_ids,
+                        )
+                    return application.start(path, message, None, **start_args)
 
         else:
             session_id = self.session_id
@@ -2577,7 +2902,13 @@ class DesktopClient:
                 result = self.application.git_publish(
                     session_id, summary, preview["fingerprint"],
                 )
-                self._result_queue.put(("git_result", f"已推送提交 {result['commit'][:12]}"))
+                message = f"已推送提交 {result['commit'][:12]}"
+                if result.get("partial"):
+                    pending = len(result.get("failed") or []) + len(
+                        result.get("skipped") or [],
+                    )
+                    message += f"；{pending} 个项目未发布"
+                self._result_queue.put(("git_result", message))
             except Exception as exc:
                 self._result_queue.put(("git_error", exc))
 
@@ -3309,6 +3640,28 @@ class DesktopClient:
         if not self._busy and status is None:
             self.status_var.set("就绪")
 
+    def _session_scope_summary(self, session: IncidentSession) -> str:
+        names = {project.id: project.name for project in self.projects}
+        preferred = [
+            names.get(project_id, project_id)
+            for project_id in session.preferred_project_ids
+        ]
+        touched = [
+            names.get(project_id, project_id)
+            for project_id in session.touched_project_ids
+            if project_id not in session.preferred_project_ids
+        ]
+        expanded = [
+            names.get(project_id, project_id)
+            for project_id in session.expanded_project_ids
+        ]
+        parts = ["优先：" + ("、".join(preferred) if preferred else "自动")]
+        if touched:
+            parts.append("已涉及（未勾选）：" + "、".join(touched))
+        if expanded:
+            parts.append("已扩展：" + "、".join(expanded))
+        return "；".join(parts)
+
     def _sync_controls(self) -> None:
         """Keep controls consistent with the durable task state and current worker."""
 
@@ -3357,7 +3710,13 @@ class DesktopClient:
         self._resize_prompt()
         self.approval_text.configure(height=12)
         self.new_task_button.configure(state="normal" if can_start_new else "disabled")
-        self.project_combo.configure(state="readonly" if can_start_new else "disabled")
+        area_locked = self.session_id is not None or self._busy
+        self.area_combo.configure(
+            state="readonly" if (not area_locked and can_start_new) else "disabled",
+        )
+        self.project_chip.set_state(
+            "locked" if area_locked else ("normal" if can_start_new else "disabled"),
+        )
         self.prompt_input.configure(state="normal" if can_send else "disabled")
         self.send_button.configure(state="normal" if can_send else "disabled")
         self.git_sync_button.configure(state="disabled" if self._busy else "normal")
@@ -3527,6 +3886,8 @@ class DesktopClient:
     def _destroy_window(self) -> None:
         """仅清理本窗口的定时回调，避免销毁子窗影响其他会话的消息循环。"""
         self._closed = True
+        if self._project_picker is not None:
+            self._project_picker.hide()
         commands = set(self.root._tclCommands or ())
         for timer in self.root.tk.call("after", "info"):
             callback = self.root.tk.call("after", "info", timer)[0]

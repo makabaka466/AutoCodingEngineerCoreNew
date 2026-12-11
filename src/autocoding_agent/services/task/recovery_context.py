@@ -8,6 +8,7 @@ from autocoding_agent.model.task.recovery import RecoveryAction
 from autocoding_agent.model.task.state import AgentCommandType, TaskState
 from autocoding_agent.services.approval.snapshot import report_text
 from autocoding_agent.services.investigation.assessment import cycle_events, read_fingerprint
+from autocoding_agent.services.investigation.project_paths import session_roots
 
 # 旧快照将这些完整指令写入用户消息。保持原文以识别历史恢复操作。
 RECOVERY_CHOICES = {
@@ -104,7 +105,7 @@ def recovery_context(session, *, incident: bool = False) -> str:
     for item in recent:
         if "saved_sha256" in item:
             item["unchanged"] = (
-                read_fingerprint(session.workspace, item["path"]) == item.pop("saved_sha256")
+                read_fingerprint(session_roots(session), item["path"]) == item.pop("saved_sha256")
             )
     if incident:
         decision = session.last_decision

@@ -22,6 +22,7 @@ from autocoding_agent.embedding_setup import (
 )
 from autocoding_agent.interfaces.datasource_ui import edit_project_sources, edit_source
 from autocoding_agent.interfaces.oracle_settings_ui import OracleSettingsDialog
+from autocoding_agent.migration import export_bundle, import_bundle, rollback_import
 from autocoding_agent.model_setup import (
     ClaudeModelSetupService,
     ModelSetupError,
@@ -85,6 +86,7 @@ class SystemSettingsDialog:
         on_knowledge_changed: Callable[[], None] | None = None,
         on_workspace_saved: Callable[[WorkspaceConfigState], None] | None = None,
         on_datasources_changed: Callable[[], None] | None = None,
+        on_manage_areas: Callable[[], None] | None = None,
     ) -> None:
         self.parent = parent
         self.model_service = model_service
@@ -105,6 +107,8 @@ class SystemSettingsDialog:
         self.on_knowledge_changed = on_knowledge_changed
         self.on_workspace_saved = on_workspace_saved
         self.on_datasources_changed = on_datasources_changed
+        self.on_manage_areas = on_manage_areas
+        self._area_editor = None
         self.required_model_setup = required_model_setup
         self.model_state = model_service.inspect()
         self.embedding_state = self.embedding_service.inspect()
@@ -548,6 +552,7 @@ class SystemSettingsDialog:
         self.git_remote_var = tk.StringVar()
         self.git_branch_var = tk.StringVar()
         self.workspace_status_var = tk.StringVar()
+        self.workspace_areas_var = tk.StringVar()
         self.workspace_status_label = self._status(tab, self.workspace_status_var, 0)
         project_row = tk.Frame(tab, bg=CARD)
         project_row.grid(row=1, column=0, sticky="ew", padx=26, pady=8)
@@ -563,6 +568,13 @@ class SystemSettingsDialog:
         self._button(project_row, "绑定数据源", self._edit_project_sources, PANEL, TEXT).pack(
             side="left", padx=4,
         )
+        self._button(project_row, "管理区域…", self._manage_areas, PANEL, TEXT).pack(
+            side="left", padx=4,
+        )
+        tk.Label(
+            project_row, textvariable=self.workspace_areas_var, bg=CARD, fg=MUTED,
+            font=("Microsoft YaHei UI", 8), anchor="e",
+        ).pack(side="right")
         self._field_label(tab, "项目名称", 2)
         self._entry(tab, self.workspace_name_var).grid(
             row=3, column=0, sticky="ew", padx=26, ipady=5,
@@ -595,6 +607,22 @@ class SystemSettingsDialog:
         self._entry(tab, self.git_branch_var).grid(
             row=10, column=0, sticky="ew", padx=26, ipady=5,
         )
+        migration_row = tk.Frame(tab, bg=CARD)
+        migration_row.grid(row=11, column=0, sticky="ew", padx=26, pady=(12, 0))
+        self._button(
+            migration_row, "导出配置…", self._export_configuration, PANEL, TEXT,
+        ).pack(side="left")
+        self._button(
+            migration_row, "导入配置…", self._import_configuration, PANEL, TEXT,
+        ).pack(side="left", padx=8)
+        self._button(
+            migration_row, "回退上次导入", self._rollback_configuration, PANEL, TEXT,
+        ).pack(side="left")
+        tk.Label(
+            tab,
+            text="迁移包只包含项目、区域和数据源引用；密码、Token 与连接指纹需在新设备重新保存。",
+            font=("Microsoft YaHei UI", 8), fg=MUTED, bg=CARD, anchor="w",
+        ).grid(row=12, column=0, sticky="ew", padx=26, pady=(6, 12))
 
     def _build_knowledge_tab(self) -> None:
         tab = self.knowledge_tab
@@ -774,6 +802,39 @@ class SystemSettingsDialog:
             self._set_workspace_status("已保存的项目路径当前不可访问，请重新选择。", DANGER)
         else:
             self._set_workspace_status("尚未配置项目路径。", MUTED)
+        if isinstance(state.config, WorkspaceProject):
+            self.workspace_areas_var.set(self._area_membership_text(state.config.id))
+        else:
+            self.workspace_areas_var.set("")
+
+    def _area_membership_text(self, project_id: str | None) -> str:
+        if not project_id:
+            return ""
+        query = getattr(self.workspace_service, "areas_for_project", None)
+        try:
+            names = "、".join(area.name for area in query(project_id)) if query else ""
+        except Exception:
+            names = ""
+        return f"所属区域：{names}" if names else "所属区域：未加入"
+
+    def _manage_areas(self) -> None:
+        if self.on_manage_areas is not None:
+            self.on_manage_areas()
+            return
+        from autocoding_agent.interfaces.desktop.area_editor import AreaEditorDialog
+
+        if self._area_editor is not None and self._area_editor.window.winfo_exists():
+            self._area_editor.window.lift()
+            return
+        self._area_editor = AreaEditorDialog(
+            self.window, self.workspace_service, self.projects,
+            on_saved=self.refresh_areas,
+        )
+
+    def refresh_areas(self) -> None:
+        self.projects = self.workspace_service.list_projects()
+        self.workspace_combo.configure(values=[project.name for project in self.projects])
+        self.workspace_areas_var.set(self._area_membership_text(self._editing_project_id))
 
     def _detect_model(self) -> None:
         self._load_model_state(
@@ -985,6 +1046,81 @@ class SystemSettingsDialog:
         )
         if selected:
             self.workspace_path_var.set(str(Path(selected).resolve()))
+
+    def _export_configuration(self) -> None:
+        selected = filedialog.askdirectory(
+            title="选择迁移包父目录", mustexist=True, parent=self.window,
+        )
+        if not selected:
+            return
+        destination = Path(selected) / "ace-config-bundle"
+        if destination.exists():
+            messagebox.showerror("导出配置", "目标目录已存在，请换一个位置。", parent=self.window)
+            return
+        try:
+            path = export_bundle(destination, self.workspace_service.store)
+        except Exception as exc:
+            messagebox.showerror("导出配置", str(exc), parent=self.window)
+            return
+        messagebox.showinfo(
+            "导出配置", f"已导出到：\n{path}\n\n密码、Token 和连接指纹不在包内。",
+            parent=self.window,
+        )
+
+    def _import_configuration(self) -> None:
+        selected = filedialog.askdirectory(
+            title="选择迁移包目录", mustexist=True, parent=self.window,
+        )
+        if not selected:
+            return
+        if not messagebox.askyesno(
+            "导入配置",
+            "导入会替换当前项目、区域和数据源引用，并自动备份。继续吗？",
+            parent=self.window,
+        ):
+            return
+        try:
+            data_dir = self.workspace_service.settings.data_dir
+            report = import_bundle(selected, data_dir)
+        except Exception as exc:
+            messagebox.showerror("导入配置", str(exc), parent=self.window)
+            return
+        self._last_migration_backup = Path(report.backup_dir) if report.backup_dir else None
+        self._reload_workspace_configuration()
+        detail = "\n".join(report.warnings) or "导入完成。"
+        messagebox.showinfo("导入配置", detail, parent=self.window)
+
+    def _rollback_configuration(self) -> None:
+        data_dir = self.workspace_service.settings.data_dir
+        backup = getattr(self, "_last_migration_backup", None)
+        if backup is None:
+            candidates = sorted((data_dir / "migration").glob("backup-*"))
+            backup = candidates[-1] if candidates else None
+        if backup is None:
+            messagebox.showinfo("回退配置", "没有可用的导入前备份。", parent=self.window)
+            return
+        if not messagebox.askyesno(
+            "回退配置", f"切回上一次导入前的配置吗？\n{backup}", parent=self.window,
+        ):
+            return
+        try:
+            rollback_import(data_dir, backup)
+        except Exception as exc:
+            messagebox.showerror("回退配置", str(exc), parent=self.window)
+            return
+        self._last_migration_backup = None
+        self._reload_workspace_configuration()
+        messagebox.showinfo("回退配置", "已切回导入前的配置。", parent=self.window)
+
+    def _reload_workspace_configuration(self) -> None:
+        self.workspace_service = WorkspaceConfigService(
+            settings=self.workspace_service.settings,
+            knowledge=self.knowledge_service,
+        )
+        self.projects = self.workspace_service.list_projects()
+        self.workspace_combo["values"] = [item.name for item in self.projects]
+        self.workspace_state = self.workspace_service.inspect()
+        self._load_workspace_state(self.workspace_state)
 
     def _new_workspace_project(self) -> None:
         self._editing_project_id = None

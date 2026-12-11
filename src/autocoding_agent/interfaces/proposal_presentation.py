@@ -14,10 +14,14 @@ def format_approval_details(
             f"方案编号：`{snapshot.id[:8]}`",
             "批准前会重新核对方案依据和目标文件；发生变化时，需要重新审阅。",
         ])
-        if snapshot.planned_paths:
+        planned = [
+            f"{item.project_id}:{item.path}" if item.project_id else item.path
+            for item in snapshot.planned_changes
+        ] or list(snapshot.planned_paths)
+        if planned:
             sections.extend([
                 "**本次批准范围**",
-                "\n\n".join(f"- `{path}`" for path in snapshot.planned_paths),
+                "\n\n".join(f"- `{path}`" for path in planned),
             ])
         if snapshot.issues:
             sections.extend(["**需先调整方案**", "\n\n".join(

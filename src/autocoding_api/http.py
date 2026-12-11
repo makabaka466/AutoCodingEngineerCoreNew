@@ -21,7 +21,18 @@ Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=10
 class CreateTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
     workflow: Literal["development", "incident"] = Field(description="工作流类型。")
-    project_id: str = Field(min_length=1, max_length=100, description="服务器项目 ID。")
+    project_id: str | None = Field(
+        default=None, min_length=1, max_length=100,
+        description="服务器项目 ID；区域异常诊断可省略。",
+    )
+    area_id: str | None = Field(
+        default=None, min_length=1, max_length=100,
+        description="异常诊断的区域 ID；须在服务端区域白名单中。",
+    )
+    preferred_project_ids: list[str] = Field(
+        default_factory=list, max_length=100,
+        description="优先项目 ID；仅适用于 incident，且必须属于所选区域。",
+    )
     message: Text = Field(description="用户问题或开发要求。")
     page_hint: Text | None = Field(default=None, description="异常诊断的页面线索。")
     external_reference: str | None = Field(
@@ -30,6 +41,15 @@ class CreateTask(BaseModel):
 
     @model_validator(mode="after")
     def incident_fields(self):
+        if not self.project_id and not self.area_id:
+            raise ValueError("必须提供 project_id 或 area_id")
+        if self.workflow == "development":
+            if self.area_id or self.preferred_project_ids:
+                raise ValueError("area_id 和 preferred_project_ids 仅适用于 incident")
+            if not self.project_id:
+                raise ValueError("开发任务必须提供 project_id")
+        elif self.preferred_project_ids and not self.area_id:
+            raise ValueError("preferred_project_ids 需要同时提供 area_id")
         if self.workflow == "development" and (self.page_hint or self.external_reference):
             raise ValueError("page_hint 和 external_reference 仅适用于 incident")
         return self

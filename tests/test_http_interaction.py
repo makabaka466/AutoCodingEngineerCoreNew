@@ -311,6 +311,9 @@ def test_diagnosis_to_review_modify_verify_is_remote_and_restartable(configured)
     assert review["pending_approval"]["review"] == {
         "snapshot_id": snapshot.id,
         "planned_paths": list(snapshot.planned_paths),
+        "planned_changes": [
+            item.model_dump(mode="json") for item in snapshot.planned_changes
+        ],
         "requires_revision": False,
     }
     assert apps["development"].get_session(job["task_id"]).source_incident_key == (

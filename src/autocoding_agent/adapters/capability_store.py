@@ -613,7 +613,8 @@ def pinned_markdown_entries(directory: Path, project: str | None = None) -> list
             if selected.is_relative_to(pinned_root.resolve()) else []
         )
     else:
-        documents = sorted(pinned_root.rglob("*.md"))
+        # 未绑定项目时只索引公共文件，避免串用其他项目的诊断知识。
+        documents = sorted(pinned_root.glob("*.md"))
     for document in documents:
         if not document.is_file():
             continue
@@ -641,7 +642,8 @@ def sync_knowledge_documents(
             raise ValueError(f"Selected knowledge project does not exist: {project}")
         sources = [selected]
     else:
-        sources = list(source_root.rglob("*.md"))
+        # 没有绑定项目时不得递归汇总其他项目的诊断文档；只保留领域根下的公共文件。
+        sources = sorted(source_root.glob("*.md"))
     # 共享知识仅随所选项目挂载；清空流转文档后立即从只读视图及索引撤下。
     if project and source_root.name in {"development", "incident"}:
         for domain, filename in (

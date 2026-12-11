@@ -15,11 +15,13 @@ class ConversationPages:
         self.visible = primary
 
     def in_scope(self, scope) -> list[DesktopClient]:
-        """只把同一项目、同一种流程中仍打开的页面展示到历史面板。"""
+        """只把同一区域、同一种流程中仍打开的页面展示到历史面板。"""
         return [page for page in self.pages if not page._closed and page._history_scope() == scope]
 
     def activate(self, page: DesktopClient) -> None:
         previous = self.visible
+        if previous is not page and previous._project_picker is not None:
+            previous._project_picker.hide()
         if previous is not page and previous is not self.primary and not previous._closed:
             previous.root.place_forget()
         if page is not self.primary:

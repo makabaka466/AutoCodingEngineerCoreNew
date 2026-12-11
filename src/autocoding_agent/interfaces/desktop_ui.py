@@ -10,6 +10,7 @@ from tkinter import messagebox
 from autocoding_agent.embedding_setup import EmbeddingSetupService
 from autocoding_agent.interfaces.desktop.workspace import (
     COLORS,
+    PROJECT_AUTO_KEY,
     DesktopClient,
     FlowKind,
     FlowPill,
@@ -28,9 +29,9 @@ from autocoding_agent.sqlserver_service import SQLServerConnectionService
 from autocoding_agent.workspace_config import WorkspaceConfigService
 
 __all__ = [
-    "COLORS", "DesktopClient", "FlowKind", "FlowPill", "GlassPanel", "RoundedButton",
-    "_format_query_observation", "format_approval_details", "incident_session_list_label",
-    "main", "session_list_label",
+    "COLORS", "PROJECT_AUTO_KEY", "DesktopClient", "FlowKind", "FlowPill", "GlassPanel",
+    "RoundedButton", "_format_query_observation", "format_approval_details",
+    "incident_session_list_label", "main", "session_list_label",
 ]
 
 logger = logging.getLogger("autocoding_agent.desktop")

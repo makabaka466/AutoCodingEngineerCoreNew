@@ -51,8 +51,10 @@ from autocoding_agent.incident.models import (
     IncidentStatus,
 )
 from autocoding_agent.interfaces.chat_transcript import ChatTranscript
+from autocoding_agent.interfaces.desktop.area_editor import AreaEditorDialog
 from autocoding_agent.interfaces.desktop_ui import (
     COLORS,
+    PROJECT_AUTO_KEY,
     DesktopClient,
     FlowKind,
     RoundedButton,
@@ -183,6 +185,8 @@ class FakeApplication:
         message: str,
         project: str | None = None,
         *,
+        area_id: str | None = None,
+        preferred_project_ids: list[str] | None = None,
         progress_sink: ProgressSink | None = None,
     ) -> AgentOutcome:
         self.calls.append(("start", str(workspace), message, project or ""))
@@ -191,6 +195,8 @@ class FakeApplication:
             workspace=str(workspace),
             goal=message,
             project=project,
+            area_id=area_id,
+            preferred_project_ids=list(preferred_project_ids or []),
             status=AgentStatus.NEEDS_INPUT,
         )
         self.sessions[session.id] = session
@@ -287,6 +293,7 @@ class FakeIncidentApplication:
         self.sessions = {item.id: item for item in sessions or []}
         self.calls: list[tuple[str, ...]] = []
         self.attachments: list[list[MessageAttachment]] = []
+        self.scope: list[tuple[str | None, list[str]]] = []
 
     def list_sessions(self) -> list[IncidentSession]:
         return list(self.sessions.values())
@@ -303,14 +310,19 @@ class FakeIncidentApplication:
         project: str | None = None,
         attachments: list[MessageAttachment] | None = None,
         progress_sink: ProgressSink | None = None,
+        area_id: str | None = None,
+        preferred_project_ids: list[str] | None = None,
     ) -> IncidentOutcome:
         self.calls.append(("start", str(workspace), problem, page_hint or "", project or ""))
         self.attachments.append(list(attachments or []))
+        self.scope.append((area_id, list(preferred_project_ids or [])))
         session = IncidentSession(
             id=str(uuid4()),
             workspace=str(workspace),
             problem=problem,
             project=project,
+            area_id=area_id,
+            preferred_project_ids=list(preferred_project_ids or []),
             page_hint=page_hint,
             status=IncidentStatus.NEEDS_INPUT,
         )
@@ -392,6 +404,12 @@ class FakeWorkspaceService:
 
     def list_projects(self) -> list[WorkspaceProject]:
         self.knowledge.ensure_project(self.project.id, legacy_name=self.project.name)
+        return [self.project]
+
+    def list_areas(self) -> list:
+        return []
+
+    def available_area_projects(self, _area_id: str) -> list[WorkspaceProject]:
         return [self.project]
 
 
@@ -1395,7 +1413,7 @@ def test_workspace_layout_search_and_collapsed_project_access(root: tk.Toplevel)
     client._toggle_history()
     root.update()
     assert client.sidebar_panel.winfo_manager() == "grid"
-    assert client.project_combo.winfo_width() > 100
+    assert client.area_combo.winfo_width() > 100
 
 
 def test_composer_grows_with_text_and_swaps_send_for_stop(root: tk.Toplevel) -> None:
@@ -1635,7 +1653,7 @@ def test_flow_selector_shows_active_flow_and_reveals_incident_fields(
     assert client.project_path_var.get() == "knowledge/incident/ace-test/ace-test.md"
 
 
-def test_project_switch_isolates_history_and_routes_new_tasks(
+def test_project_switch_routes_new_tasks_without_touching_history(
     root: tk.Toplevel, tmp_path: Path,
 ) -> None:
     knowledge = MarkdownKnowledgeService(tmp_path / "ace")
@@ -1659,30 +1677,127 @@ def test_project_switch_isolates_history_and_routes_new_tasks(
         root, app, FakeIncidentApplication([incident]),
         knowledge_service=knowledge, workspace_service=service,
     )
-    assert client._session_ids == [sa.id]
-    client.session_id = sa.id
-    client._render_session(sa)
-    client.project_var.set(b.name)
-    client._on_project_selected(None)
-    second_page = client._window_group[-1]
-    assert second_page is not client and client.session_id == sa.id
-    assert second_page.session_id is None
-    assert second_page._session_ids == [sb.id]
-    assert second_page.workspace_var.get() == str(second)
-    operations = _capture_operation(second_page)
-    second_page.prompt_input.insert("1.0", "处理 B")
-    second_page._send_message()
+    # 未选择区域时，历史是该流程的全部会话，项目选择不再切历史。
+    assert set(client._session_ids) == {sa.id, sb.id}
+    client._toggle_project(b.id)
+    assert client.project_var.get() == "项目 B"
+    assert set(client._session_ids) == {sa.id, sb.id}
+    operations = _capture_operation(client)
+    client.prompt_input.insert("1.0", "处理 B")
+    client._send_message()
     operations[0]()
     assert app.calls[-1] == ("start", str(second), "处理 B", b.id)
+    # 已打开的会话锁定项目选择，不会改写原任务。
+    client.session_id = sa.id
+    client._render_session(sa)
+    client._toggle_project(b.id)
+    assert client.project_var.get() == "项目 A"
     client._select_flow(FlowKind.INCIDENT)
     incident_page = client._window_group[-1]
     assert client.session_id == sa.id and client.flow == FlowKind.DEVELOPMENT
     assert incident_page._session_ids == [incident.id]
     assert incident_page.project_path_var.get().endswith(f"incident/{a.id}/{a.id}.md")
-    incident_page.project_var.set(b.name)
-    incident_page._on_project_selected(None)
-    assert incident_page._session_ids == []
+    incident_page._toggle_project(b.id)
+    assert incident_page.project_var.get() == "项目 B"
+    assert incident_page._session_ids == [incident.id]
     assert app.get_session(sa.id).workspace == str(first)
+
+
+def test_history_follows_area_and_development_start_records_area(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    a = service.save_project("项目 A", first)
+    b = service.save_project("项目 B", second)
+    area = service.save_area("车载", [a.id, b.id])
+    inside = _session()
+    inside.workspace, inside.project, inside.area_id = str(first), a.id, area.id
+    outside = _session()
+    outside.workspace, outside.project = str(second), b.id
+    app = FakeApplication([inside, outside])
+    client = DesktopClient(
+        root, app, knowledge_service=knowledge, workspace_service=service,
+    )
+    assert client._session_ids == [outside.id]
+    client._on_area_selected("车载")
+    assert client._session_ids == [inside.id]
+    client._toggle_project(b.id)
+    assert client.project_var.get() == "项目 B"
+    assert client._session_ids == [inside.id]
+    operations = _capture_operation(client)
+    client.prompt_input.insert("1.0", "按区域处理")
+    client._send_message()
+    operations[0]()
+    created = next(item for item in app.sessions.values() if item.goal == "按区域处理")
+    assert created.area_id == area.id
+    assert app.calls[-1] == ("start", str(second), "按区域处理", b.id)
+
+
+def test_project_picker_lists_area_projects_and_toggles_preferred_scope(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    a = service.save_project("项目 A", first)
+    b = service.save_project("项目 B", second)
+    service.save_area("车载", [a.id, b.id])
+    client = DesktopClient(
+        root, FakeApplication(), FakeIncidentApplication(),  # type: ignore[arg-type]
+        knowledge_service=knowledge, workspace_service=service,
+    )
+    client._select_flow(FlowKind.INCIDENT)
+    client._on_area_selected("车载")
+    client._open_project_picker(True)
+    picker = client._project_picker
+    assert picker is not None and picker.visible
+    state = picker._state
+    assert state.title == "项目范围 · 车载"
+    assert state.read_only is False
+    assert [row.mode for row in state.rows] == ["radio", "check", "check"]
+    assert state.rows[0].checked is True
+    client._toggle_project(b.id)
+    picker.refresh()
+    assert client._flow_preferred[FlowKind.INCIDENT] == [b.id]
+    assert picker._state.rows[0].checked is False
+    assert next(row for row in picker._state.rows if row.key == b.id).checked is True
+    client._toggle_project(PROJECT_AUTO_KEY)
+    picker.refresh()
+    assert client._flow_preferred[FlowKind.INCIDENT] == []
+    assert picker._state.rows[0].checked is True
+    picker.hide()
+    assert not picker.visible
+    # 鼠标展开不固定，指针离开后自动关闭。
+    client._open_project_picker(False)
+    assert picker.visible and picker.pinned is False
+    client._schedule_project_picker_close()
+    deadline = time.time() + 1.0
+    while picker.visible and time.time() < deadline:
+        root.update()
+        time.sleep(0.02)
+    assert not picker.visible
+    # 键盘展开固定，只有 Esc 或点击浮层外才关闭。
+    client._open_project_picker(True)
+    assert picker.visible and picker.pinned is True
+    client._schedule_project_picker_close()
+    for _ in range(10):
+        root.update()
+        time.sleep(0.02)
+    assert picker.visible
+    picker._click(SimpleNamespace(x=-5, y=-5))
+    assert not picker.visible
 
 
 def test_project_settings_creates_both_documents_and_keeps_them_on_rename(
@@ -1765,6 +1880,164 @@ def test_incident_flow_routes_problem_from_configured_workspace(
             "ace-test",
         )
     ]
+
+
+def test_area_editor_creates_area_from_selected_projects(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    first = service.save_project("接口服务", tmp_path / "first")
+    second = service.save_project("MES 客户端", tmp_path / "second")
+    dialog = AreaEditorDialog(root, service, [first, second])
+
+    dialog.name_var.set("车载")
+    dialog.project_list.selection_set(0)
+    dialog.project_list.selection_set(1)
+    dialog._save()
+
+    areas = service.list_areas()
+    assert [area.name for area in areas] == ["车载"]
+    assert areas[0].project_ids == [first.id, second.id]
+    dialog.window.destroy()
+
+
+def test_area_editor_saves_project_role_metadata(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    first = service.save_project("接口服务", tmp_path / "first")
+    second = service.save_project("MES 客户端", tmp_path / "second")
+    dialog = AreaEditorDialog(root, service, [first, second])
+
+    dialog.name_var.set("车载")
+    dialog.project_list.selection_set(0)
+    dialog._on_project_selection(None)
+    dialog.alias_var.set("写入方")
+    dialog.role_var.set("接口")
+    dialog.priority_var.set("7")
+    dialog.business_source_var.set("ds-biz")
+    dialog.menu_source_var.set("ds-menu")
+    dialog._save()
+
+    area = service.list_areas()[0]
+    binding = next(item for item in area.bindings if item.project_id == first.id)
+    assert binding.alias == "写入方"
+    assert binding.role == "接口"
+    assert binding.priority == 7
+    assert binding.default_business_source == "ds-biz"
+    assert binding.default_menu_source == "ds-menu"
+    dialog.window.destroy()
+
+
+def test_incident_area_history_filters_by_initiating_area(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    (tmp_path / "first").mkdir()
+    first = service.save_project("接口服务", tmp_path / "first")
+    area = service.save_area("车载", [first.id])
+    inside = IncidentSession(
+        id=str(uuid4()), workspace=str(tmp_path / "first"), problem="区域内的诊断",
+        project=first.id, area_id=area.id,
+    )
+    outside = IncidentSession(
+        id=str(uuid4()), workspace=str(tmp_path / "first"), problem="区域外的诊断",
+        project=first.id,
+    )
+    incident = FakeIncidentApplication([inside, outside])
+    client = DesktopClient(
+        root,
+        FakeApplication(),  # type: ignore[arg-type]
+        incident,  # type: ignore[arg-type]
+        workspace_service=service,
+    )
+    client._select_flow(FlowKind.INCIDENT)
+    client._on_area_selected("车载")
+    client._load_recent_sessions()
+
+    assert [item.title for item in client._recent_sessions] == ["区域内的诊断"]
+
+
+def test_scope_summary_lists_preferred_and_touched_projects(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    first = service.save_project("接口服务", tmp_path / "first")
+    second = service.save_project("MES 客户端", tmp_path / "second")
+    client = DesktopClient(
+        root, FakeApplication(),  # type: ignore[arg-type]
+        workspace_service=service,
+    )
+    session = IncidentSession(
+        id=str(uuid4()), workspace=str(tmp_path / "first"), problem="包装报错",
+        project=first.id, area_id="ace-area-vehicle",
+        preferred_project_ids=[first.id], touched_project_ids=[second.id],
+    )
+
+    summary = client._session_scope_summary(session)
+
+    assert "优先：接口服务" in summary
+    assert "已涉及（未勾选）：MES 客户端" in summary
+
+
+def test_incident_area_selector_routes_scope_and_priority_primary(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    interface = service.save_project("接口服务", first)
+    mes = service.save_project("MES 客户端", second)
+    area = service.save_area("车载", [interface.id, mes.id])
+    area.bindings[0].priority = 1
+    area.bindings[1].priority = 9
+    service.store._save_areas([area])
+
+    incident_application = FakeIncidentApplication()
+    client = DesktopClient(
+        root,
+        FakeApplication(),  # type: ignore[arg-type]
+        incident_application,  # type: ignore[arg-type]
+        workspace_service=service,
+    )
+    client._select_flow(FlowKind.INCIDENT)
+    client._on_area_selected("车载")
+
+    assert client.area_var.get() == "车载"
+    assert client._flow_projects[FlowKind.INCIDENT] == mes.id
+    client._flow_preferred[FlowKind.INCIDENT] = [interface.id]
+    client._refresh_area_options()
+    client._refresh_project_options()
+    operations = _capture_operation(client)
+    client.prompt_input.insert("1.0", "包装时提示没有有效测试记录")
+
+    client._send_message()
+    operations[0]()
+
+    assert incident_application.scope == [(area.id, [interface.id])]
+    assert incident_application.calls[0][1] == str(Path(interface.path).resolve())
 
 
 def test_incident_screenshot_paste_attaches_image_and_allows_image_only_send(
@@ -2237,7 +2510,8 @@ def test_new_page_is_available_while_parent_runs_and_keeps_queues_separate(root,
     assert child.root.winfo_toplevel() is root
     assert child._result_queue is not client._result_queue
     assert not child._busy and client._busy
-    assert str(child.project_combo.cget("state")) == "readonly"
+    assert child.project_chip.state == "locked"
+    assert str(child.area_combo.cget("state")) == "disabled"
     assert client.new_window_button.cget("state") == "normal"
     assert client.new_window_button.cget("text").startswith("会话")
     assert client._visible_client is child
@@ -2257,7 +2531,8 @@ def test_bound_page_opens_new_task_without_replacing_its_session(root, tmp_path)
     assert child.session_id == session.id
     assert len(client._window_group) == 3
     assert client._window_group[-1].session_id is None
-    assert str(client._window_group[-1].project_combo.cget("state")) == "readonly"
+    assert client._window_group[-1].project_chip.state == "normal"
+    assert str(client._window_group[-1].area_combo.cget("state")) == "readonly"
 
 
 def test_close_primary_conversation_waits_without_stopping_other_page(root, tmp_path):

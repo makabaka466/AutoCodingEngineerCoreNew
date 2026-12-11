@@ -5,7 +5,11 @@ from __future__ import annotations
 import tkinter as tk
 from collections.abc import Callable
 
-from autocoding_agent.interfaces.desktop.widgets import GlassPanel, action_button
+from autocoding_agent.interfaces.desktop.widgets import (
+    GlassPanel,
+    ProjectSummaryChip,
+    action_button,
+)
 from autocoding_agent.interfaces.desktop_theme import COLORS, IconButton, Tooltip
 
 
@@ -15,6 +19,7 @@ class MessageComposer:
         toggle_details: Callable, clear_attachments: Callable, show_context: Callable,
         open_model: Callable, send: Callable, stop: Callable, sync_git: Callable,
         publish_git: Callable, resume_trace: Callable, finish_trace: Callable,
+        open_projects: Callable, leave_projects: Callable,
     ) -> None:
         self.composer_panel = GlassPanel(
             main,
@@ -133,16 +138,23 @@ class MessageComposer:
 
         action_row = tk.Frame(self.composer_frame, bg=COLORS["input"])
         action_row.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 11))
-        action_row.grid_columnconfigure(0, weight=1)
+        action_row.grid_columnconfigure(2, weight=1)
         self.context_button = IconButton(
             action_row, "plus", "添加图片、文件或使用项目工具", show_context)
         self.context_button.grid(row=0, column=0, sticky="w")
+        self.project_chip = ProjectSummaryChip(
+            action_row,
+            on_activate=open_projects,
+            on_enter=lambda: open_projects(False),
+            on_leave=leave_projects,
+        )
+        self.project_chip.grid(row=0, column=1, sticky="w", padx=(6, 0))
         self.model_shortcut = tk.Button(
             action_row, text="模型设置",
             command=open_model, bg=COLORS["input"],
             fg=COLORS["muted"], relief="flat", bd=0, font=("Microsoft YaHei UI", 9),
             cursor="hand2")
-        self.model_shortcut.grid(row=0, column=1, sticky="e", padx=8)
+        self.model_shortcut.grid(row=0, column=3, sticky="e", padx=8)
         Tooltip(self.model_shortcut, "当前模型配置 · 点击打开设置")
         self.send_button = action_button(
             action_row,
@@ -151,12 +163,12 @@ class MessageComposer:
             background=COLORS["accent"],
             active_background=COLORS["accent_hover"],
         )
-        self.send_button.grid(row=0, column=2, sticky="e")
+        self.send_button.grid(row=0, column=4, sticky="e")
         self.stop_button = action_button(
             action_row, "停止", stop,
             background="#FBE8E6", active_background="#F4D4CF",
         )
-        self.stop_button.grid(row=0, column=2, sticky="e")
+        self.stop_button.grid(row=0, column=4, sticky="e")
         self.stop_button.grid_remove()
         self.stop_button.configure(state="disabled")
         self.git_sync_button = action_button(

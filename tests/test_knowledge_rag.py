@@ -183,6 +183,34 @@ def test_manual_index_builds_vector_and_fts_then_marks_document_outdated(
     assert stale_result.hits == []
 
 
+def test_retrieval_scopes_across_touched_projects_only(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    second = project / "knowledge" / "incident" / "ace-two"
+    second.mkdir(parents=True)
+    (second / "ace-two.md").write_text(
+        "# MES 知识\n\n## 包装\n\n包装页面读取有效测试记录，失效后提示重新测试。\n",
+        encoding="utf-8",
+    )
+    service = build_fake_rag_service(
+        Settings(data_dir=tmp_path / "data"), project_root=project,
+    )
+    for document in service.refresh_documents():
+        service.index_document(document.id)
+
+    scoped = service.retrieve(
+        "包装页面 有效测试记录", domain=KnowledgeDomain.INCIDENT,
+        projects=["ace-two"],
+    )
+    other = service.retrieve(
+        "包装页面 有效测试记录", domain=KnowledgeDomain.INCIDENT,
+        projects=["生物"],
+    )
+
+    assert scoped.hits
+    assert all(hit.project in {None, "ace-two"} for hit in scoped.hits)
+    assert all(hit.project in {None, "生物"} for hit in other.hits)
+
+
 def test_remove_index_keeps_source_markdown_and_excludes_it_from_retrieval(
     tmp_path: Path,
 ) -> None:

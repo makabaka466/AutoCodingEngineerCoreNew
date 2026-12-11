@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Collection
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol
 
 from autocoding_agent.core.search_policy import search_policy_repair_prompt
@@ -28,6 +29,7 @@ from autocoding_agent.model.task.state import TaskState
 from autocoding_agent.ports.runtime import RuntimeInterruptedError, RuntimePolicyBlockedError
 from autocoding_agent.services.approval.snapshot import normalized_path
 from autocoding_agent.services.investigation.assessment import read_fingerprint
+from autocoding_agent.services.investigation.project_scope import ProjectScope
 from autocoding_agent.services.task.progress import (
     ProgressProjector,
     ProgressSink,
@@ -180,7 +182,11 @@ class RuntimeLifecycle:
             and not activity.data.get("is_error", True)
             and hasattr(session, "workspace")
         ):
-            fingerprint = read_fingerprint(session.workspace, str(activity.data.get("path") or ""))
+            scope = ProjectScope.from_session(session)
+            path = str(activity.data.get("path") or "")
+            root = scope.root_for_project(activity.data.get("project_id")) or scope.primary_root
+            reference = path if Path(path).is_absolute() else str(Path(root) / path)
+            fingerprint = read_fingerprint(scope.roots, reference)
             if fingerprint:
                 event.data["content_sha256"] = fingerprint
         if self.record_test_commands:
@@ -191,8 +197,26 @@ class RuntimeLifecycle:
         if (mode == "implement" and approval is not None
                 and activity.kind == RuntimeEventKind.TOOL_STARTED
                 and (activity.tool_name or "").casefold() in {"edit", "write"}):
-            path = normalized_path(session.workspace, str(activity.data.get("path") or ""))
-            if path not in approval.planned_paths:
+            raw = str(activity.data.get("path") or "")
+            scope = ProjectScope.from_session(session)
+            project_id = activity.data.get("project_id")
+            root = scope.root_for_project(project_id) or scope.primary_root
+            if not project_id and Path(raw).is_absolute():
+                try:
+                    entry, _ = scope.entry_for_path(raw)
+                except ValueError:
+                    entry = None
+                if entry is not None:
+                    project_id, root = entry.project_id, entry.root
+            path = normalized_path(root, raw)
+            allowed = {
+                (item.project_id, item.path) for item in approval.planned_changes
+            }
+            permitted = (
+                (project_id, path) in allowed
+                if allowed else path in approval.planned_paths
+            )
+            if not path or not permitted:
                 # stdout事件并非同步许可握手：可能已写入，先保留事件再停止后续执行并核对。
                 raise RuntimePolicyBlockedError(
                     "发现审批范围外的写操作，已请求停止后续执行，需核对文件实际状态。",

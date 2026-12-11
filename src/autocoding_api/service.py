@@ -80,10 +80,63 @@ class ApiService:
         if self.queue.latest_job(task_id)["status"] in {"queued", "running"}:
             raise ApiError(409, "请等待当前操作完成")
         try:
+            if session.area_id and session.approved_write_project_ids:
+                return self._area_git_preview(session)
             with self.scheduler.acquire("git", str(uuid4()), task["workspace"], write=True):
                 return self.git(owner, task).preview()
         except GitVersionError as exc:
             raise ApiError(409, str(exc)) from exc
+
+    def _area_git_preview(self, session) -> dict:
+        """与桌面端保持同一份项目级预览和组合指纹。"""
+        snapshot = getattr(session, "approved_execution", None)
+        report = getattr(session, "implementation_report", None)
+        if snapshot is not None and snapshot.planned_projects:
+            project_ids = list(snapshot.planned_projects)
+        elif report is not None and report.project_changed_paths:
+            project_ids = list(report.project_changed_paths)
+        else:
+            project_ids = list(session.approved_write_project_ids)
+        previews = []
+        for project_id in project_ids:
+            root = session.project_roots.get(project_id)
+            if not root:
+                continue
+            project = self.config.projects.get(project_id)
+            if project is None or not project.git_remote:
+                previews.append({
+                    "project_id": project_id, "files": [],
+                    "fingerprint": None, "status": "no_remote",
+                })
+                continue
+            service = GitVersionService(GitTarget(
+                project.workspace, project.git_remote, project.git_branch or "",
+            ))
+            with self.scheduler.acquire("git", str(uuid4()), root, write=True):
+                preview = service.preview()
+            previews.append({
+                "project_id": project_id,
+                "files": preview["files"], "fingerprint": preview["fingerprint"],
+                "remote": preview["remote"], "branch": preview["branch"],
+                "status": "ready",
+            })
+        ready = [item for item in previews if item["status"] == "ready"]
+        if not ready:
+            raise GitVersionError("获批项目均未配置 Git 远端。")
+        combined = hashlib.sha256(json.dumps(
+            [(item["project_id"], item["fingerprint"]) for item in previews],
+            sort_keys=True,
+        ).encode()).hexdigest()
+        return {
+            "branch": ready[0]["branch"], "remote": ready[0]["remote"],
+            "head": "", "fingerprint": combined,
+            "files": [
+                f"{item['project_id']}:{path}"
+                for item in previews for path in item["files"]
+            ],
+            "projects": previews,
+            "pending_push": False,
+        }
 
     @staticmethod
     def approval_id(session) -> str | None:
@@ -165,21 +218,83 @@ class ApiService:
         )
 
     @staticmethod
-    def _check_user_paths(workspace, payload: dict) -> None:
+    def _check_user_paths(workspace, payload: dict, roots=None) -> None:
+        roots = roots or payload.get("authorized_roots") or workspace
         try:
             validate_user_source_paths(
-                workspace, (payload.get("message") or "") + "\n" + (payload.get("page_hint") or ""),
+                roots, (payload.get("message") or "") + "\n" + (payload.get("page_hint") or ""),
             )
         except ValueError as exc:
             # 远端用户按项目 ID 授权；提示可操作的纠正方式，保留服务器目录隐私。
             raise ApiError(422, "源码路径与任务工作目录不一致，请更正路径或调整工作目录。") from exc
 
     def create(self, owner: str, key: str, payload: dict) -> dict:
+        area_id = payload.get("area_id")
+        if area_id:
+            return self._create_in_area(owner, key, payload, area_id)
+        if not payload.get("project_id"):
+            raise ApiError(422, "缺少 project_id")
         project = self.project(owner, payload["project_id"])
         self._check_user_paths(project.workspace, payload)
         return self.queue.enqueue(
             owner=owner, key=key, operation="start", payload=payload,
             task={"workflow": payload["workflow"], "project_id": payload["project_id"],
+                  "workspace": str(project.workspace),
+                  "knowledge_project": project.knowledge_project},
+        )
+
+    def _create_in_area(self, owner: str, key: str, payload: dict, area_id: str) -> dict:
+        """区域任务：主项目取用户请求或白名单首个可见项目，只授权可见成员。"""
+        if payload["workflow"] != "incident":
+            raise ApiError(422, "区域仅适用于异常诊断")
+        members = self.config.areas.get(area_id)
+        if not members:
+            raise ApiError(422, "区域不存在或未授权")
+        allowed = set(self.config.users[owner].projects)
+        authorized = [project_id for project_id in members if project_id in allowed]
+        if not authorized:
+            raise ApiError(403, "无权访问该区域的任何项目")
+        preferred = list(dict.fromkeys(payload.get("preferred_project_ids") or []))
+        if any(project_id not in allowed for project_id in preferred):
+            raise ApiError(403, "无权访问勾选的项目")
+        if any(project_id not in members for project_id in preferred):
+            raise ApiError(422, "勾选的项目不属于所选区域")
+        requested = payload.get("project_id")
+        if requested and requested not in members:
+            raise ApiError(422, "项目不属于所选区域")
+        if requested and requested not in allowed:
+            raise ApiError(403, "无权访问此项目")
+        primary = requested or authorized[0]
+        ordered = [primary, *[project_id for project_id in authorized if project_id != primary]]
+        project = self.config.projects[primary]
+        selected = [project_id for project_id in preferred if project_id in authorized]
+        enriched = {
+            **payload,
+            "project_id": primary,
+            "area_id": area_id,
+            "preferred_project_ids": selected,
+            "candidate_project_ids": ordered,
+            "project_roots": {
+                project_id: str(self.config.projects[project_id].workspace)
+                for project_id in ordered
+            },
+            "authorized_roots": [
+                str(self.config.projects[project_id].workspace)
+                for project_id in ordered
+            ],
+        }
+        # 调用人有权访问的其他项目路径也可先出现在描述里；真正扩展仍由引擎按线索执行。
+        validation_roots = list(dict.fromkeys([
+            *[str(self.config.projects[project_id].workspace) for project_id in ordered],
+            *[
+                str(self.config.projects[project_id].workspace)
+                for project_id in allowed if project_id in self.config.projects
+            ],
+        ]))
+        self._check_user_paths(project.workspace, enriched, roots=validation_roots)
+        return self.queue.enqueue(
+            owner=owner, key=key, operation="start", payload=enriched,
+            task={"workflow": payload["workflow"], "project_id": primary,
                   "workspace": str(project.workspace),
                   "knowledge_project": project.knowledge_project},
         )
@@ -193,7 +308,19 @@ class ApiService:
         if payload["expected_version"] != version:
             raise ApiError(409, "任务版本已变化，请重新查询后提交")
         if operation in {"message", "resume"} and payload.get("message"):
-            self._check_user_paths(task["workspace"], payload)
+            roots = (
+                getattr(session, "authorized_roots", None)
+                if session is not None else None
+            ) or task["workspace"]
+            allowed = getattr(session, "allowed_project_ids", None) or []
+            roots = list(dict.fromkeys([
+                *roots,
+                *[
+                    str(self.config.projects[project_id].workspace)
+                    for project_id in allowed if project_id in self.config.projects
+                ],
+            ]))
+            self._check_user_paths(roots, payload, roots=roots)
         if operation == "message":
             if session is None:
                 raise ApiError(409, "任务尚未建立，请等待创建操作完成")
@@ -308,6 +435,9 @@ class ApiService:
                 pending["review"] = {
                     "snapshot_id": snapshot.id,
                     "planned_paths": list(snapshot.planned_paths),
+                    "planned_changes": [
+                        item.model_dump(mode="json") for item in snapshot.planned_changes
+                    ],
                     "requires_revision": bool(snapshot.issues),
                 }
         return {

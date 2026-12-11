@@ -155,7 +155,9 @@ class GitVersionService:
                 "head": head, "files": files.stdout.splitlines(),
                 "fingerprint": fingerprint, "pending_push": True, "summary": summary}
 
-    def publish(self, summary: str, fingerprint: str) -> dict:
+    def publish(
+        self, summary: str, fingerprint: str, files: list[str] | tuple[str, ...] | None = None,
+    ) -> dict:
         """Commit exactly the reviewed snapshot, then push without force."""
         summary = summary.strip()
         if not summary or "\n" in summary or len(summary) > 120:
@@ -163,9 +165,22 @@ class GitVersionService:
         reviewed = self.preview()
         if fingerprint != reviewed["fingerprint"]:
             raise GitVersionError("待提交文件已变化，请重新查看修改清单。")
+        selected: list[str] | None = None
+        if files is not None:
+            selected = list(dict.fromkeys(str(item).replace("\\", "/") for item in files))
+            unknown = [item for item in selected if item not in reviewed["files"]]
+            if unknown:
+                raise GitVersionError("提交清单包含未审阅或未变更的文件，请重新查看。")
+            if not selected:
+                raise GitVersionError("本次任务没有可提交的文件。")
+            cached = self._git("diff", "--cached", "--name-only").stdout.splitlines()
+            if set(cached) - set(selected):
+                raise GitVersionError("暂存区包含本次任务之外的文件，请先处理后再提交。")
         if reviewed["pending_push"]:
             if summary != reviewed["summary"] or self._pending_push()["fingerprint"] != fingerprint:
                 raise GitVersionError("待推送提交已变化，请重新审阅。")
+            if selected is not None and set(reviewed["files"]) != set(selected):
+                raise GitVersionError("待推送提交包含本次任务之外的文件，请人工处理。")
             self._git("push", self.target.remote, f"HEAD:refs/heads/{self.target.branch}")
             return {"commit": reviewed["head"], "branch": self.target.branch,
                     "remote": self.target.remote, "summary": summary}
@@ -174,9 +189,15 @@ class GitVersionService:
             raise GitVersionError("远端代码已变化，请先处理差异并重新审阅。")
         if self.preview()["fingerprint"] != fingerprint:
             raise GitVersionError("拉取远端期间文件已变化，请重新查看修改清单。")
-        self._git("add", "--all")
-        if not self._git("diff", "--cached", "--name-only").stdout:
+        if selected is None:
+            self._git("add", "--all")
+        else:
+            self._git("add", "--", *selected)
+        staged_files = set(self._git("diff", "--cached", "--name-only").stdout.splitlines())
+        if not staged_files:
             raise GitVersionError("没有可提交的文件。")
+        if selected is not None and staged_files != set(selected):
+            raise GitVersionError("暂存内容与本次任务批准的文件清单不一致，已停止提交。")
         staged_tree = self._git("write-tree").stdout.strip()
         self._git("commit", "-m", summary)
         commit = self._head()

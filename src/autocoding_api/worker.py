@@ -6,6 +6,7 @@ import logging
 import os
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Event, Thread
 
 from autocoding_agent.adapters.execution_scheduler import QueuedTaskStopped
@@ -15,6 +16,10 @@ from autocoding_agent.core.state_machine.models import TaskState
 from autocoding_agent.datasources import DataSourceService
 from autocoding_agent.git_version import GitTarget, GitVersionError
 from autocoding_agent.incident.application import build_incident_application
+from autocoding_agent.services.investigation.project_scope import (
+    ScopeRevoked,
+    restrict_to_projects,
+)
 from autocoding_agent.sqlserver_service import SQLServerConnectionService
 from autocoding_api.config import ServerConfig
 from autocoding_api.service import ApiService
@@ -82,6 +87,10 @@ def build_services(config: ServerConfig):
         settings, database=reader if settings.incident_sqlite_path is None else None,
         database_reference=reference if settings.incident_sqlite_path is None else None,
         git_targets=git_targets,
+        project_roots={
+            project_id: str(project.workspace)
+            for project_id, project in config.projects.items()
+        },
     )
     return {"development": development, "incident": incident}
 
@@ -237,8 +246,14 @@ class Worker:
                 self.service.queue.domain_id(task["id"]),
                 payload["summary"], payload["fingerprint"],
             )
+            label = "提交已推送"
+            if published.get("partial"):
+                pending = len(published.get("failed") or []) + len(
+                    published.get("skipped") or [],
+                )
+                label += f"；{pending} 个项目未发布"
             self.service.queue.progress(
-                job["id"], {"label": "提交已推送", "commit": published["commit"]},
+                job["id"], {"label": label, "commit": published["commit"]},
             )
             return
         domain_id = self.service.queue.domain_id(task["id"])
@@ -263,6 +278,8 @@ class Worker:
                 )
             return
         if job["operation"] == "resume":
+            if session is not None:
+                self._restrict_scope(application, task, domain_id)
             if session is None:
                 # 崩溃发生在领域会话建立前；用户显式恢复才允许开始原任务。
                 initial_operation, original = self.service.queue.original_operation(task["id"])
@@ -287,20 +304,96 @@ class Worker:
                     command_id=job["id"], progress_sink=sink,
                 )
         elif job["operation"] == "message":
+            self._restrict_scope(application, task, domain_id)
             application.send(
                 domain_id, payload["message"], command_id=job["id"], progress_sink=sink
             )
         else:
             raise ApiError(400, "不支持的操作")
 
-    @staticmethod
-    def _start(application, task, payload, sink):
+    def _restrict_scope(self, application, task, domain_id: str) -> None:
+        """续聊/恢复前复核当前用户权限；主项目被撤销时立即拒绝。"""
+        if not hasattr(application, "restrict_scope"):
+            return
+        user = self.service.config.users.get(task["owner"])
+        allowed = list(user.projects) if user else []
+        try:
+            application.restrict_scope(domain_id, allowed)
+        except ScopeRevoked as exc:
+            raise ApiError(403, str(exc)) from exc
+
+    def _start(self, application, task, payload, sink):
         kwargs = {"session_id": task["id"], "project": task["knowledge_project"],
                   "progress_sink": sink}
         if task["workflow"] == "incident":
+            user = self.service.config.users.get(task["owner"])
             kwargs.update(page_hint=payload.get("page_hint"), source="api",
-                          external_reference=payload.get("external_reference"))
+                          external_reference=payload.get("external_reference"),
+                          allowed_project_ids=list(user.projects) if user else [])
+            area_id = payload.get("area_id")
+            if area_id:
+                roots, candidates, preferred, project_roots = self._area_scope(
+                    task, payload, area_id,
+                )
+                kwargs.update(
+                    area_id=area_id,
+                    preferred_project_ids=preferred,
+                    candidate_project_ids=candidates,
+                    authorized_roots=roots,
+                    project_roots=project_roots,
+                )
         application.start(task["workspace"], payload["message"], **kwargs)
+
+    def _area_scope(
+        self, task, payload, area_id: str,
+    ) -> tuple[list[str], list[str], list[str], dict[str, str]]:
+        """执行前按当前配置重算范围；只允许缩小，绝不自动扩大。"""
+        config = self.service.config
+        user = config.users.get(task["owner"])
+        members = config.areas.get(area_id, [])
+        if not user or not members or task["project_id"] not in user.projects:
+            raise ApiError(403, "区域授权已撤销")
+        current = [project_id for project_id in members if project_id in user.projects]
+        supplied_candidates = list(dict.fromkeys(
+            payload.get("candidate_project_ids") or [],
+        ))
+        candidates = (
+            [project_id for project_id in supplied_candidates if project_id in current]
+            if supplied_candidates else current
+        )
+        if task["project_id"] not in candidates:
+            raise ApiError(403, "区域授权已撤销")
+        current_roots = {str(config.projects[project_id].workspace) for project_id in current}
+        supplied_roots = [
+            str(Path(root).expanduser().resolve())
+            for root in payload.get("authorized_roots") or []
+        ]
+        roots = (
+            [root for root in supplied_roots if root in current_roots]
+            if supplied_roots else [str(config.projects[project_id].workspace)
+                                    for project_id in candidates]
+        )
+        if not roots:
+            raise ApiError(403, "区域授权已撤销")
+        root_set = set(roots)
+        if str(config.projects[task["project_id"]].workspace) not in root_set:
+            raise ApiError(403, "主项目路径已变化或授权已撤销")
+        # 只有仍拥有授权根的项目才进入本轮候选，路径变更不会自动获得新目录。
+        candidates = [
+            project_id for project_id in candidates
+            if str(config.projects[project_id].workspace) in root_set
+        ]
+        preferred = [
+            project_id for project_id in dict.fromkeys(
+                payload.get("preferred_project_ids") or [],
+            )
+            if project_id in candidates
+        ]
+        project_roots = {
+            project_id: str(config.projects[project_id].workspace)
+            for project_id in candidates
+        }
+        return roots, candidates, preferred, project_roots
 
     def _remediate(self, application, task, payload, sink) -> None:
         source = self.service.queue.task(payload["source_incident_id"], task["owner"])
@@ -317,6 +410,12 @@ class Worker:
             or not incident.can_remediate
         ):
             raise ApiError(409, "诊断轮次、版本或工作区已变化，请重新查询")
+        user = self.service.config.users.get(task["owner"])
+        try:
+            # 交接只继承当前仍可访问的项目根，不能携带已撤销的授权。
+            restrict_to_projects(incident, list(user.projects) if user else [])
+        except ScopeRevoked as exc:
+            raise ApiError(403, str(exc)) from exc
         outcome = application.start_incident_remediation(
             incident, session_id=task["id"], progress_sink=sink,
             solution_number=payload.get("solution_number"),

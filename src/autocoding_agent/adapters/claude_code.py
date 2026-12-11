@@ -346,9 +346,11 @@ class ClaudeCodeRuntime:
         tool_context: dict[str, tuple[str, dict[str, Any]]] = {}
         model_calls = 0
         tool_output_chars = 0
+        workspace_roots = tuple(turn.workspace_roots or [turn.workspace])
+        root_projects = dict(turn.root_projects or {})
         search_guard = BoundedSearchGuard(
             turn.workspace,
-            [item for item in [turn.capability_dir, *turn.additional_dirs] if item],
+            [item for item in [turn.capability_dir, *workspace_roots] if item],
             max_calls=self.settings.agent_search_budget,
             hard_limit=self.settings.agent_search_hard_limit,
             extension=self.settings.agent_search_extension,
@@ -472,6 +474,8 @@ class ClaudeCodeRuntime:
                             violation.tool_name,
                             blocked_input,
                             turn.workspace,
+                            workspace_roots,
+                            root_projects,
                         )
                         event_sink(
                             RuntimeActivity(
@@ -524,6 +528,8 @@ class ClaudeCodeRuntime:
                         part,
                         run_id=run_id,
                         workspace=turn.workspace,
+                        workspace_roots=workspace_roots,
+                        root_projects=root_projects,
                         tool_context=tool_context, attachment_paths=turn.attachment_paths,
                     ):
                         if (activity.kind == RuntimeEventKind.TOOL_STARTED
@@ -1006,6 +1012,8 @@ def _stream_activities(
     *,
     run_id: str,
     workspace: str,
+    workspace_roots: tuple[str, ...] | list[str] = (),
+    root_projects: dict[str, str] | None = None,
     tool_context: dict[str, tuple[str, dict[str, Any]]],
     attachment_paths: tuple[str, ...] | list[str] = (),
 ) -> list[RuntimeActivity]:
@@ -1018,7 +1026,10 @@ def _stream_activities(
                 kind=RuntimeEventKind.SYSTEM_INIT,
                 summary="Claude Code initialized the Runtime session.",
                 data={
-                    "model": _safe_runtime_text(str(envelope.get("model") or ""), workspace),
+                    "model": _safe_runtime_text(
+                        str(envelope.get("model") or ""), workspace,
+                        roots=workspace_roots,
+                    ),
                 },
             )
         )
@@ -1033,7 +1044,10 @@ def _stream_activities(
             continue
         block_type = block.get("type")
         if event_type == "assistant" and block_type == "text":
-            summary = _safe_runtime_text(str(block.get("text") or ""), workspace, limit=1600)
+            summary = _safe_runtime_text(
+                str(block.get("text") or ""), workspace,
+                roots=workspace_roots, limit=1600,
+            )
             if summary:
                 activities.append(
                     RuntimeActivity(
@@ -1045,7 +1059,9 @@ def _stream_activities(
         elif event_type == "assistant" and block_type == "tool_use":
             tool_name = str(block.get("name") or "unknown")
             tool_use_id = str(block.get("id") or "") or None
-            data = _safe_tool_data(tool_name, block.get("input"), workspace)
+            data = _safe_tool_data(
+                tool_name, block.get("input"), workspace, workspace_roots, root_projects,
+            )
             if tool_name.casefold() == "read" and attachment_paths:
                 raw = block.get("input")
                 path = raw.get("file_path") if isinstance(raw, dict) else None
@@ -1164,46 +1180,93 @@ def _search_policy_violation(
     return None
 
 
-def _safe_tool_data(tool_name: str, raw_input: Any, workspace: str) -> dict[str, Any]:
+def _safe_tool_data(
+    tool_name: str,
+    raw_input: Any,
+    workspace: str,
+    workspace_roots: tuple[str, ...] | list[str] = (),
+    root_projects: dict[str, str] | None = None,
+) -> dict[str, Any]:
     if not isinstance(raw_input, dict):
         return {}
     if tool_name.casefold() == "bash":
         return {
-            "command": _safe_runtime_text(str(raw_input.get("command") or ""), workspace, limit=800)
+            "command": _safe_runtime_text(
+                str(raw_input.get("command") or ""), workspace,
+                roots=workspace_roots, limit=800,
+            )
         }
     data: dict[str, Any] = {}
     for key in ("file_path", "path"):
         if raw_input.get(key):
-            data["path"] = _safe_path_hint(str(raw_input[key]), workspace)
+            hint, project_id = _safe_path_hint(
+                str(raw_input[key]), workspace, workspace_roots, root_projects,
+            )
+            data["path"] = hint
+            if project_id:
+                data["project_id"] = project_id
             break
     if raw_input.get("pattern"):
         data["pattern"] = _safe_runtime_text(
-            str(raw_input["pattern"]), workspace, limit=300
+            str(raw_input["pattern"]), workspace,
+            roots=workspace_roots, limit=300,
         )
     for key in ("glob", "type", "output_mode"):
         if raw_input.get(key):
-            data[key] = _safe_runtime_text(str(raw_input[key]), workspace, limit=100)
+            data[key] = _safe_runtime_text(
+                str(raw_input[key]), workspace, roots=workspace_roots, limit=100,
+            )
     head_limit = raw_input.get("head_limit")
     if isinstance(head_limit, int) and not isinstance(head_limit, bool):
         data["head_limit"] = head_limit
     return data
 
 
-def _safe_path_hint(value: str, workspace: str) -> str:
-    candidate = Path(value)
+def _safe_path_hint(
+    value: str,
+    workspace: str,
+    workspace_roots: tuple[str, ...] | list[str] = (),
+    root_projects: dict[str, str] | None = None,
+) -> tuple[str, str | None]:
+    """返回相对路径和项目归属；越界路径仍以占位符隐藏真实位置。"""
+    candidate = Path(value).expanduser()
+    primary = str(Path(workspace).resolve())
+    roots = [str(Path(root).resolve()) for root in (workspace_roots or (primary,)) if root]
+    root_projects = root_projects or {}
     if candidate.is_absolute():
         try:
-            return candidate.resolve().relative_to(Path(workspace).resolve()).as_posix()
-        except ValueError:
-            return "<OUTSIDE_WORKSPACE>"
+            resolved = candidate.resolve()
+        except (OSError, ValueError):
+            return "<OUTSIDE_WORKSPACE>", None
+        matched: str | None = None
+        for root in roots:
+            if resolved.is_relative_to(root) and (
+                matched is None or len(Path(root).parts) > len(Path(matched).parts)
+            ):
+                matched = root
+        if matched is None:
+            return "<OUTSIDE_WORKSPACE>", None
+        return resolved.relative_to(matched).as_posix(), root_projects.get(matched)
     if ".." in candidate.parts:
-        return "<OUTSIDE_WORKSPACE>"
-    return candidate.as_posix()
+        return "<OUTSIDE_WORKSPACE>", None
+    return candidate.as_posix(), root_projects.get(primary)
 
 
-def _safe_runtime_text(value: str, workspace: str, *, limit: int = 300) -> str:
+def _safe_runtime_text(
+    value: str,
+    workspace: str,
+    *,
+    roots: tuple[str, ...] | list[str] = (),
+    limit: int = 300,
+) -> str:
     text = _redact(value)
-    text = re.sub(re.escape(str(Path(workspace).resolve())), "<WORKSPACE>", text, flags=re.I)
+    primary = str(Path(workspace).resolve())
+    candidates = {primary, *[
+        str(Path(root).resolve()) for root in roots if root
+    ]}
+    for root in sorted(candidates, key=len, reverse=True):
+        placeholder = "<WORKSPACE>" if root == primary else "<PROJECT_ROOT>"
+        text = re.sub(re.escape(root), placeholder, text, flags=re.I)
     text = re.sub(re.escape(str(Path.home())), "<USER_HOME>", text, flags=re.I)
     text = " ".join(text.split())
     return text[:limit] + ("…（已截短）" if len(text) > limit else "")

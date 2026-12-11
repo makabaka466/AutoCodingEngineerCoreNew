@@ -49,6 +49,22 @@ def exclusive_task(method):
     return wrapped
 
 
+def _turn_roots(session, mode: str) -> list[str] | None:
+    """按本轮真实可访问的项目根占用资源；写阶段只锁主项目与获批项目。"""
+    from autocoding_agent.services.investigation.project_scope import ProjectScope
+
+    scope = ProjectScope.from_session(session)
+    if mode == "inspect":
+        roots = list(scope.roots)
+    else:
+        approved = set(getattr(session, "approved_write_project_ids", []) or [])
+        roots = [
+            entry.root for entry in scope.entries
+            if entry.root == scope.primary_root or entry.project_id in approved
+        ]
+    return list(dict.fromkeys(roots)) or None
+
+
 def scheduled_turn(method):
     """先保存本轮输入，再等待资源；恢复时不丢排队输入，也不重放未知副作用。"""
     parameters = signature(method)
@@ -84,11 +100,13 @@ def scheduled_turn(method):
                   "owner_pid": os.getpid(), "scheduled": True},
         ))
         engine.sessions.save(session)
+        turn_roots = _turn_roots(session, mode)
         try:
             with scheduler.acquire(
                 workflow, session.id, session.workspace, write=mode != "inspect",
                 progress_sink=values.get("progress_sink"),
                 stop_requested=lambda: engine._stop_requested(session.id),
+                roots=turn_roots,
             ):
                 return method(engine, *args, **kwargs)
         except QueuedTaskStopped as exc:
@@ -117,6 +135,14 @@ class ExecutionScheduler:
             WHERE state IN ('reserved','queued','running','stopping');
             CREATE INDEX IF NOT EXISTS execution_active_state ON execution_slots(state, queued_at);
         """)
+        # 旧库补列：多项目任务需要同时占用多个根目录。
+        try:
+            with closing(self.database.connect()) as db, db:
+                db.execute(
+                    "ALTER TABLE execution_slots ADD COLUMN roots TEXT NOT NULL DEFAULT '[]'",
+                )
+        except sqlite3.OperationalError:
+            pass
         with closing(self.database.connect()) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
@@ -177,14 +203,34 @@ class ExecutionScheduler:
                            "('reserved','queued','running','stopping')",
                            (time.time(), request_id))
 
+    @staticmethod
+    def _canonical_roots(workspace: str | Path, roots: list[str] | None) -> list[str]:
+        values = roots or [str(workspace)]
+        return list(dict.fromkeys(
+            os.path.normcase(str(Path(item).resolve())) for item in values if item
+        )) or [os.path.normcase(str(Path(workspace).resolve()))]
+
+    @staticmethod
+    def _overlaps(left: list[str], right: list[str]) -> bool:
+        for one in left:
+            for other in right:
+                if Path(one).is_relative_to(other) or Path(other).is_relative_to(one):
+                    return True
+        return False
+
     @contextmanager
     def acquire(self, workflow: str, task_id: str, workspace: str | Path, *,
-                write: bool = False, progress_sink=None, stop_requested=None):
-        root = os.path.normcase(str(Path(workspace).resolve()))
+                write: bool = False, progress_sink=None, stop_requested=None,
+                roots: list[str] | None = None):
+        canonical = self._canonical_roots(workspace, roots)
+        root = canonical[0]
         with self.reserve(workflow, task_id) as request_id:
             with closing(self.database.connect()) as db, db:
-                db.execute("UPDATE execution_slots SET state='queued',workspace=?,access=? "
-                           "WHERE request_id=?", (root, "write" if write else "read", request_id))
+                db.execute(
+                    "UPDATE execution_slots SET state='queued',workspace=?,roots=?,access=? "
+                    "WHERE request_id=?",
+                    (root, json.dumps(canonical), "write" if write else "read", request_id),
+                )
             notified = False
             while True:
                 if stop_requested and stop_requested():
@@ -212,8 +258,11 @@ class ExecutionScheduler:
                             item["queued_at"], item["request_id"]
                         ) > (own["queued_at"], own["request_id"]):
                             continue
-                        other = Path(item["workspace"])
-                        overlaps = Path(root).is_relative_to(other) or other.is_relative_to(root)
+                        try:
+                            other_roots = json.loads(item["roots"] or "[]")
+                        except (TypeError, ValueError):
+                            other_roots = [item["workspace"]]
+                        overlaps = self._overlaps(canonical, other_roots or [item["workspace"]])
                         if overlaps and (write or item["access"] == "write"):
                             blocked = True
                             break

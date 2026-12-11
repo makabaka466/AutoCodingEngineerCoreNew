@@ -50,6 +50,7 @@ class KnowledgeRetriever(Protocol):
         *,
         domain: KnowledgeDomain,
         project: str | None = None,
+        projects: list[str] | None = None,
         workspace_id: str | None = None,
         limit: int = 6,
     ) -> KnowledgeRetrievalResult: ...
