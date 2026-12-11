@@ -495,9 +495,23 @@ class IncidentQueries:
             "the chosen page in source and do not repeat the lookup unless a mapping is stale.\n"
             + result.model_dump_json()
         )
-        if not hit_projects and len(probed) > 1:
-            # 没有源码命中时，把各来源的菜单一起交给模型比对，而不由宿主猜测入口。
-            message += "\nAll probed menus: " + json.dumps(probed, ensure_ascii=False)
+        if len(probed) > 1:
+            # 多个来源时把各来源命中的候选一起交给模型，避免单一来源命中断送其他候选。
+            candidates = [
+                {
+                    "datasource_id": item["datasource_id"],
+                    "project_ids": item["project_ids"],
+                    "menus": [
+                        row for row in item["rows"]
+                        if any(paths.get("candidate_paths")
+                               for paths in row["project_paths"].values())
+                    ],
+                }
+                for item in probed
+            ]
+            message += "\nAll probed menu candidates: " + json.dumps(
+                candidates, ensure_ascii=False,
+            )
         return message
 
     def _record_query_results(
