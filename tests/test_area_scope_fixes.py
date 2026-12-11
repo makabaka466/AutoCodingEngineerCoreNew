@@ -654,3 +654,49 @@ def test_area_publish_commits_each_project_with_reviewed_files(tmp_path):
         "branch": "main", "remote": "origin",
     }]
     assert result["partial"] is False
+
+
+def test_partial_implementation_pauses_instead_of_completing(tmp_path):
+    from test_agent_flows import ScriptedRuntime, _settings
+
+    from autocoding_agent.application import build_application
+    from autocoding_agent.core.models import AgentDecision, AgentStatus
+    from autocoding_agent.model.task.state import TaskState
+
+    first, second = tmp_path / "one", tmp_path / "two"
+    (first / "src").mkdir(parents=True)
+    (second / "src").mkdir(parents=True)
+    (first / "src" / "A.cs").write_text("a", encoding="utf-8")
+    (second / "src" / "B.cs").write_text("b", encoding="utf-8")
+
+    proposal = ChangeProposal(
+        summary="修改 A、B", changes=[
+            ProposedChange(path="src/A.cs", project_id="ace-one", area="A",
+                           current="a", proposed="A"),
+            ProposedChange(path="src/B.cs", project_id="ace-two", area="B",
+                           current="b", proposed="B"),
+        ], expected_result="通过", impact=[], validation=[],
+    )
+    runtime = ScriptedRuntime(
+        AgentDecision(
+            status=AgentStatus.APPROVAL_REQUIRED, message="需要批准。",
+            approval=ApprovalRequest(scope=ApprovalScope.MODIFY, reason="修改",
+                                     proposal=proposal),
+        ),
+        AgentDecision(status=AgentStatus.COMPLETED, message="完成。"),
+    )
+    app = build_application(settings=_settings(tmp_path / "state"), runtime=runtime)
+
+    pending = app.start(
+        first, "修改 A、B 两个项目。",
+        area_id="ace-area",
+        authorized_roots=[str(first), str(second)],
+        project_roots={"ace-one": str(first), "ace-two": str(second)},
+    )
+
+    # 模拟实现只改了 A，B 未改。
+    (first / "src" / "A.cs").write_text("A", encoding="utf-8")
+
+    outcome = app.approve(pending.session_id)
+
+    assert outcome.task_state == TaskState.PAUSED

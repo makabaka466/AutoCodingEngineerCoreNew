@@ -1059,8 +1059,19 @@ class AgentEngine:
                 report = session.implementation_report
                 if report and (report.out_of_scope_paths or report.unverified_paths):
                     implementation_audit.capture_after_failure(session, command.id)
+                    # TODO(9.8.16): 范围外写入目前只阻断不恢复；待接入 Git 后按审批
+                    # 指纹 checkout 恢复被改文件，确保被拒绝文件的字节保持原值。
                     return self._require_recovery(
                         session, "实施结果包含范围外操作或尚未核实的文件。", run, command.id,
+                    )
+                if report and report.partial:
+                    # 多项目只完成部分，不能当作整体完成；暂停并保留剩余操作。
+                    return self._pause_at_boundary(
+                        session, command,
+                        message=(
+                            "部分项目已完成修改，其余项目尚未完成，不能视为整体成功。"
+                            "点击继续任务处理剩余项目。\n\n" + report_text(report)
+                        ),
                     )
 
             if mode == AgentMode.IMPLEMENT and self.artifact_recorder is not None:
