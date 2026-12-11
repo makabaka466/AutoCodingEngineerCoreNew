@@ -1190,12 +1190,17 @@ def _safe_tool_data(
     if not isinstance(raw_input, dict):
         return {}
     if tool_name.casefold() == "bash":
-        return {
+        data = {
             "command": _safe_runtime_text(
                 str(raw_input.get("command") or ""), workspace,
                 roots=workspace_roots, limit=800,
             )
         }
+        # Bash 命令在启动工作目录下运行；归属主项目，供验证证据按项目核对。
+        project_id = (root_projects or {}).get(str(Path(workspace).resolve()))
+        if project_id:
+            data["project_id"] = project_id
+        return data
     data: dict[str, Any] = {}
     for key in ("file_path", "path"):
         if raw_input.get(key):

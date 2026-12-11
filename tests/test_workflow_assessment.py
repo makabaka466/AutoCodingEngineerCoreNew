@@ -169,6 +169,43 @@ def test_verification_needs_successful_observed_command(
     )
 
 
+def test_verification_command_is_attributed_to_its_own_project(tmp_path: Path) -> None:
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    for root in (first, second):
+        (root / "src").mkdir(parents=True)
+    session = AgentSession(
+        workspace=str(first), goal="修复",
+        authorized_roots=[str(first), str(second)],
+        project_roots={"ace-one": str(first), "ace-two": str(second)},
+    )
+    session.events = [
+        AgentEvent(
+            type=EventType.TOOL_FINISHED,
+            message="Command returned.",
+            data={
+                "tool_name": "Bash",
+                "tool_use_id": "test-1",
+                "is_error": False,
+                "exit_code": 0,
+                "project_id": "ace-one",
+            },
+        )
+    ]
+    assessment = WorkflowAssessment(
+        phase=ProgressPhase.DIAGNOSING_CAUSE, reason="验证通过。",
+        evidence=[WorkflowEvidence(kind="validation", reference="test-1",
+                                   project_id="ace-two")],
+        result=ResultKind.VERIFIED,
+    )
+    decision = AgentDecision(status=AgentStatus.COMPLETED, message="完成。", assessment=assessment)
+
+    bound = bind_assessment(session, decision, mode="verify")
+
+    assert not bound.evidence[0].verified
+    assert bound.result != ResultKind.VERIFIED
+
+
 def test_new_edit_stage_invalidates_earlier_verification(tmp_path: Path) -> None:
     session = AgentSession(workspace=str(tmp_path), goal="修复")
     session.events = [

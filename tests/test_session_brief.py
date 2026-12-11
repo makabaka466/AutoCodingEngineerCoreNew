@@ -143,3 +143,22 @@ def test_image_evidence_brief_is_bounded_and_valid(tmp_path: Path) -> None:
 
     assert text.startswith("<image_evidence>")
     assert _payload(text, tag="image_evidence")["images"][0]["path"] == str(image)
+
+
+def test_same_named_queries_across_projects_are_kept_distinct(tmp_path: Path) -> None:
+    session = _session(tmp_path)
+    first = _sample("same_lookup")
+    first.project_id = "ace-one"
+    first.datasource_id = "ds-one"
+    second = _sample("same_lookup")
+    second.project_id = "ace-two"
+    second.datasource_id = "ds-two"
+    session.query_evidence = [first, second]
+
+    payload = _payload(incident_round_brief(
+        session, reason="reinvestigation", exclude_latest_sample=False,
+    ))
+
+    identities = {(item["project_id"], item["datasource_id"])
+                  for item in payload["prior_samples"]}
+    assert identities == {("ace-one", "ds-one"), ("ace-two", "ds-two")}

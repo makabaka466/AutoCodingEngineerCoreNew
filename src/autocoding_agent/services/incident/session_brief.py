@@ -103,9 +103,9 @@ def _trace_payload(session: IncidentSession) -> dict[str, Any] | None:
 
 def _prior_queries(session: IncidentSession, cited: set[str]) -> list[dict[str, Any]]:
     observations = session.query_observations[session.cycle_query_observation_start :]
-    latest: dict[str, tuple[int, Any]] = {}
+    latest: dict[tuple, tuple[int, Any]] = {}
     for index, item in enumerate(observations):
-        latest[item.query_name] = (index, item)
+        latest[(item.project_id, item.datasource_id, item.query_name)] = (index, item)
     ordered = sorted(
         latest.values(),
         key=lambda pair: (pair[1].query_name not in cited, -pair[0]),
@@ -113,6 +113,8 @@ def _prior_queries(session: IncidentSession, cited: set[str]) -> list[dict[str, 
     return [
         {
             "query_name": item.query_name,
+            "project_id": item.project_id,
+            "datasource_id": item.datasource_id,
             "stage": item.stage,
             "status": item.status.value,
             "rows": item.returned_rows,
@@ -132,9 +134,9 @@ def _prior_samples(
     ]
     if exclude_latest and samples:
         samples = samples[:-1]
-    latest: dict[str, tuple[int, Any]] = {}
+    latest: dict[tuple, tuple[int, Any]] = {}
     for index, item in enumerate(samples):
-        latest[item.query_name] = (index, item)
+        latest[(item.project_id, item.datasource_id, item.query_name)] = (index, item)
     ordered = sorted(
         latest.values(),
         key=lambda pair: (
@@ -146,6 +148,8 @@ def _prior_samples(
     return [
         {
             "query_name": item.query_name,
+            "project_id": item.project_id,
+            "datasource_id": item.datasource_id,
             "columns": item.columns,
             "rows": item.rows[:_MAX_SAMPLE_ROWS],
             "returned_rows": item.returned_rows,

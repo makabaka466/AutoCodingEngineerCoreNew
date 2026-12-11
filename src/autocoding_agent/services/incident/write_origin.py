@@ -152,16 +152,21 @@ def verified_write_link(session: IncidentSession, decision: IncidentDecision,
                         direct: list[WorkflowEvidence], upstream: list[WorkflowEvidence]) -> bool:
     trace, entry = decision.trace, decision.entry
     link = trace.write_link
-    binding = session.database_binding
     if (trace.direct_basis != "historical_write" or trace.cause_status != "upstream_confirmed"
-            or not link or link.state_query == link.operation_query or not binding
-            or (session.project and session.project != binding.project)
-            or entry.data_source not in binding.binding.source_ids
+            or not link or link.state_query == link.operation_query or not entry.data_source
             or not any(ref.verified and ref.kind == "code" for ref in direct + upstream)):
+        return False
+    # 数据证据身份由项目 + 数据源共同确定；主项目只用于定位任务发起位置。
+    bindings = dict(session.project_bindings or {})
+    if session.database_binding is not None:
+        bindings[session.database_binding.project] = session.database_binding
+    if not any(entry.data_source in snapshot.binding.source_ids for snapshot in bindings.values()):
         return False
     state = _sample(session, direct, link.state_query, entry.data_source)
     operation = _sample(session, upstream, link.operation_query, entry.data_source)
     if not state or not operation or state.source != operation.source:
+        return False
+    if state.project_id and operation.project_id and state.project_id != operation.project_id:
         return False
     target = entry.data_object.replace("[", "").replace("]", "").casefold()
     if (state.source_object.casefold() != target

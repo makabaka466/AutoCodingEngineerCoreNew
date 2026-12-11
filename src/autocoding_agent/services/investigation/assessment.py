@@ -182,12 +182,19 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
                     )
                 )
             else:
+                event_project = data.get("project_id")
+                project_match = (
+                    (model_project == event_project)
+                    if model_project and event_project
+                    else (not model_project or len(scope.entries) == 1)
+                )
                 matched = (
                     event.type.value == "tool_finished"
                     and str(data.get("tool_name", "")).casefold() == "bash"
                     and data.get("tool_use_id") == item.reference
                     and not data.get("is_error", True)
                     and data.get("exit_code") == 0
+                    and project_match
                 )
             if matched:
                 if item.kind == "code":
