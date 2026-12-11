@@ -115,6 +115,7 @@ def import_bundle(
     path_map = path_map or {}
     remapped: list[str] = []
     disabled: list[str] = []
+    resolved_paths: dict[str, str] = {}
     for project in projects:
         mapped = path_map.get(project.id) or path_map.get(project.path)
         candidate = Path(mapped or project.path).expanduser()
@@ -123,7 +124,14 @@ def import_bundle(
         except (OSError, RuntimeError):
             resolved = None
         if resolved is not None and resolved.is_dir():
-            project.path = str(resolved)
+            key = str(resolved)
+            previous = resolved_paths.get(key)
+            if previous is not None and previous != project.id:
+                raise WorkspaceConfigError(
+                    f"项目 {previous} 与 {project.id} 映射到同一路径：{key}"
+                )
+            resolved_paths[key] = project.id
+            project.path = key
             project.disabled = False
             if mapped:
                 remapped.append(project.id)
@@ -183,6 +191,9 @@ def import_bundle(
                 ),
             )
         catalog.projects = valid_projects
+    else:
+        # 迁移包未携带数据源配置：保留当前设备绑定，避免新项目意外继承或丢失旧库。
+        warnings.append("迁移包未包含数据源配置，已保留当前设备上的数据源绑定。")
 
     targets = [
         (store.path.with_name("projects.json"),
@@ -269,17 +280,23 @@ def rollback_import(data_dir: str | Path, backup_dir: str | Path) -> tuple[str, 
             Path(data_dir).expanduser().resolve() / "database" / "datasources.json",
         ),
     ]
-    restored = []
+    prepared: list[tuple[Path, Any]] = []
     for source, target in pairs:
         if source.is_file():
-            _atomic_json(target, json.loads(source.read_text(encoding="utf-8")))
-            restored.append(target.name)
-        else:
-            # 导入前不存在该配置文件时，回退必须移除导入新增的版本。
-            target.unlink(missing_ok=True)
-    if not restored:
+            try:
+                payload = json.loads(source.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise WorkspaceConfigError(f"备份文件损坏：{source.name}") from exc
+            prepared.append((target, payload))
+    if not prepared:
         raise WorkspaceConfigError("备份中没有可恢复的配置。")
-    return tuple(restored)
+    # 全部校验通过后再动手：先移除导入新增的配置，再写入备份版本，避免删掉现有配置后才发现备份损坏。
+    for source, target in pairs:
+        if not source.is_file():
+            target.unlink(missing_ok=True)
+    for target, payload in prepared:
+        _atomic_json(target, payload)
+    return tuple(target.name for target, _ in prepared)
 
 
 def _read_json(path: Path) -> Any:
@@ -339,7 +356,7 @@ def _backup_existing(store: WorkspaceConfigStore) -> Path | None:
         return None
     directory = (
         store.path.parent.parent / "migration"
-        / f"backup-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+        / f"backup-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')}"
     )
     directory.mkdir(parents=True, exist_ok=True)
     for path in existing:

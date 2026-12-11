@@ -1121,6 +1121,13 @@ class SystemSettingsDialog:
         self.workspace_combo["values"] = [item.name for item in self.projects]
         self.workspace_state = self.workspace_service.inspect()
         self._load_workspace_state(self.workspace_state)
+        # 迁移/回退可能替换数据源引用，刷新本类下拉并通知外部列表。
+        try:
+            self._refresh_sources()
+        except (AttributeError, ValueError):
+            pass
+        if self.on_datasources_changed is not None:
+            self.on_datasources_changed()
 
     def _new_workspace_project(self) -> None:
         self._editing_project_id = None

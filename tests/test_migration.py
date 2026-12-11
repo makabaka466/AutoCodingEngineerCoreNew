@@ -163,3 +163,78 @@ def test_rollback_switches_back_to_the_backup(tmp_path):
 
     assert "projects.json" in restored
     assert [item.id for item in WorkspaceConfigStore(target).list_projects()] == [kept.id]
+
+
+def test_import_without_datasources_keeps_local_bindings_and_warns(tmp_path):
+    source = WorkspaceConfigStore(tmp_path / "source")
+    (tmp_path / "one").mkdir()
+    project = source.save_project("one", tmp_path / "one")
+    source.save_area("车载", [project.id])
+    bundle = export_bundle(tmp_path / "bundle", source)
+    # 源端没有保存数据源，导出包自然不含 datasources.json。
+
+    target = tmp_path / "target"
+    (target / "one").mkdir(parents=True)
+    WorkspaceConfigStore(target).save_project("one", target / "one")
+    datasource_path = target / "database" / "datasources.json"
+    datasource_path.parent.mkdir(parents=True, exist_ok=True)
+    datasource_path.write_text(json.dumps({
+        "sources": {"ds-old": DataSourceDefinition(
+            datasource_id="ds-old", name="旧库", environment="test",
+        ).model_dump(mode="json")},
+        "projects": {project.id: {"source_ids": ["ds-old"]}},
+        "connection_fingerprints": {},
+    }, ensure_ascii=False), encoding="utf-8")
+
+    report = import_bundle(bundle, target)
+
+    assert any("数据源" in w for w in report.warnings)
+    datasources = json.loads(datasource_path.read_text(encoding="utf-8"))
+    assert "ds-old" in datasources["sources"]
+    assert datasources["projects"][project.id] == {"source_ids": ["ds-old"]}
+
+
+def test_rollback_empty_backup_dir_fails_without_touching_config(tmp_path):
+    target = tmp_path / "target"
+    (target / "one").mkdir(parents=True)
+    WorkspaceConfigStore(target).save_project("one", target / "one")
+    before = (target / "workspace" / "projects.json").read_text(encoding="utf-8")
+    empty = tmp_path / "empty-backup"
+    empty.mkdir()
+
+    with pytest.raises(WorkspaceConfigError, match="备份"):
+        migration.rollback_import(target, empty)
+
+    after = (target / "workspace" / "projects.json").read_text(encoding="utf-8")
+    assert json.loads(after) == json.loads(before)
+
+
+def test_rollback_corrupt_backup_fails_without_touching_config(tmp_path):
+    target = tmp_path / "target"
+    (target / "one").mkdir(parents=True)
+    WorkspaceConfigStore(target).save_project("one", target / "one")
+    before = (target / "workspace" / "projects.json").read_text(encoding="utf-8")
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    (backup / "projects.json").write_text("{ not valid json", encoding="utf-8")
+
+    with pytest.raises(WorkspaceConfigError, match="损坏"):
+        migration.rollback_import(target, backup)
+
+    after = (target / "workspace" / "projects.json").read_text(encoding="utf-8")
+    assert json.loads(after) == json.loads(before)
+
+
+def test_import_rejects_two_projects_mapped_to_same_path(tmp_path):
+    source = WorkspaceConfigStore(tmp_path / "source")
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    p1 = source.save_project("one", tmp_path / "one")
+    p2 = source.save_project("two", tmp_path / "two")
+    bundle = export_bundle(tmp_path / "bundle", source)
+
+    with pytest.raises(WorkspaceConfigError, match="同一路径"):
+        import_bundle(
+            bundle, tmp_path / "target",
+            path_map={p1.id: str(tmp_path / "one"), p2.id: str(tmp_path / "one")},
+        )
