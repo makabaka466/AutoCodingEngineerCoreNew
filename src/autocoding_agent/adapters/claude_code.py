@@ -1196,8 +1196,11 @@ def _safe_tool_data(
                 roots=workspace_roots, limit=800,
             )
         }
-        # Bash 命令在启动工作目录下运行；归属主项目，供验证证据按项目核对。
-        project_id = (root_projects or {}).get(str(Path(workspace).resolve()))
+        # 归属命令实际引用的项目（脚本/路径），而不是启动工作目录；跨项目验证时
+        # 命令可能在主目录运行、验证目标却在次项目。
+        project_id = _bash_command_project(
+            str(raw_input.get("command") or ""), workspace, root_projects,
+        )
         if project_id:
             data["project_id"] = project_id
         return data
@@ -1255,6 +1258,46 @@ def _safe_path_hint(
     if ".." in candidate.parts:
         return "<OUTSIDE_WORKSPACE>", None
     return candidate.as_posix(), root_projects.get(primary)
+
+
+def _bash_command_project(
+    command: str,
+    workspace: str,
+    root_projects: dict[str, str] | None,
+) -> str | None:
+    """从 bash 命令推断验证目标项目；无法确定时回退启动工作目录的主项目。"""
+    primary = str(Path(workspace).resolve())
+    if not root_projects:
+        return None
+    roots = [(str(Path(root).resolve()), project_id)
+             for root, project_id in root_projects.items()]
+    matched: str | None = None
+    matched_len = -1
+    for token in re.findall(r"[^\s]+", command):
+        candidate = token.strip("\"'")
+        if not candidate or candidate.startswith("-"):
+            continue
+        path = Path(candidate)
+        if not path.suffix and "/" not in candidate and "\\" not in candidate:
+            continue
+        try:
+            resolved = (
+                path.resolve() if path.is_absolute()
+                else (Path(workspace) / path).resolve()
+            )
+        except (OSError, ValueError):
+            continue
+        for root, project_id in roots:
+            try:
+                if resolved.is_relative_to(root) and len(Path(root).parts) > matched_len:
+                    matched, matched_len = project_id, len(Path(root).parts)
+            except (OSError, ValueError):
+                continue
+    if matched is not None:
+        return matched
+    return next(
+        (project_id for root, project_id in roots if root == primary), None,
+    )
 
 
 def _safe_runtime_text(

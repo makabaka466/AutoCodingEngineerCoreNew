@@ -81,6 +81,9 @@ class AgentSession(BaseModel):
     last_usage: AgentUsage = Field(default_factory=AgentUsage)
     capability_document: str | None = None
     database_binding: TaskDataSources | None = None
+    project_bindings: dict[str, TaskDataSources] = Field(
+        default_factory=dict, description="候选项目各自冻结的数据源绑定；跨项目开发按项目选择。"
+    )
     database_reference: str | None = None
     query_observations: list[QueryObservation] = Field(default_factory=list)
     hermes_skill_observations: list[HermesSkillObservation] = Field(default_factory=list)
