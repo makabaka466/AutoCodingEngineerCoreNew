@@ -22,6 +22,7 @@ from autocoding_agent.model.approval.proposal import (
 from autocoding_agent.model.development.session import AgentSession
 from autocoding_agent.services.approval.snapshot import snapshot_approval
 from autocoding_agent.services.handoff.remediation import remediation_brief
+from autocoding_agent.workspace_config import WorkspaceConfigStore
 
 
 def test_remediation_brief_carries_area_scope_and_attribution(tmp_path):
@@ -122,6 +123,33 @@ def test_ambiguous_same_named_file_across_projects_is_rejected(tmp_path):
     ))
     assert snapshot.planned_changes == ()
     assert any("多个项目" in issue for issue in snapshot.issues)
+
+
+def test_area_development_start_resolves_area_without_explicit_roots(tmp_path):
+    data_dir = tmp_path / "state"
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    (first / "src").mkdir(parents=True)
+    (second / "src").mkdir(parents=True)
+    store = WorkspaceConfigStore(data_dir)
+    p1 = store.save_project("接口项目", first)
+    p2 = store.save_project("MES 客户端", second)
+    area = store.save_area("车载", [p1.id, p2.id])
+
+    runtime = ScriptedRuntime(AgentDecision(
+        status=AgentStatus.NEEDS_INPUT, message="请确认。",
+    ))
+    app = build_application(settings=_settings(data_dir), runtime=runtime)
+
+    app.start(
+        first, "区域开发。", None,
+        area_id=area.id, preferred_project_ids=[p1.id],
+    )
+
+    turn = runtime.turns[0]
+    assert str(second.resolve()) in turn.additional_dirs
+    assert turn.root_projects[str(second.resolve())] == p2.id
+    assert "<project_scope>" in turn.system_prompt
 
 
 def test_area_development_start_mounts_candidate_roots(tmp_path):
