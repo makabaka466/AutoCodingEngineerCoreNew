@@ -6,7 +6,9 @@ requesting permission to edit files.
 1. Explain the evidence-backed current state and the problem being solved.
 2. Describe each concrete change with its affected file or area, what exists now, and what it will
    become. Set `path` whenever a concrete workspace file is known; use a null path only for a
-   genuinely non-file area. Separate confirmed facts from design choices.
+   genuinely non-file area. In area tasks, set `project_id` for every change; this phase only permits
+   writes to the primary project, so list other projects as read-only dependencies or separate
+   follow-up proposals. Separate confirmed facts from design choices.
 3. State the expected user-visible or technical result, important impact, and how the result should
    be validated. Preserve existing API/method names, signatures, and observable contracts unless the
    user explicitly requests a change; explain the compatibility impact of any requested change.

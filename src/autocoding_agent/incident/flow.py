@@ -79,6 +79,7 @@ from autocoding_agent.services.incident.continuation import (
     reopen_completed_cycle,
     unread_incident_materials,
 )
+from autocoding_agent.services.incident.db_tool_audit import ingest_db_tool_audit
 from autocoding_agent.services.incident.decision_review import (
     database_fact_source,
     record_assessment,
@@ -132,6 +133,8 @@ from autocoding_agent.services.investigation.entry_verification import (
     entry_verification_gaps,
 )
 from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.services.investigation.project_paths import session_roots
+from autocoding_agent.services.knowledge.business_flow import business_flow_context
 from autocoding_agent.services.knowledge.hermes_consultation import (
     HermesConsultationCoordinator,
 )
@@ -193,6 +196,7 @@ class IncidentEngine:
         database_access: TaskDatabaseAccess | None = None,
         scheduler: ExecutionScheduler | None = None,
         stop_control: StopControl | None = None,
+        project_registry: dict[str, str] | None = None,
     ) -> None:
         if max_page_query_rounds < 1 or max_page_query_rounds > 5:
             raise ValueError("max_page_query_rounds must be between 1 and 5")
@@ -226,11 +230,62 @@ class IncidentEngine:
             save=self.sessions.save,
             stop_requested=self._stop_requested,
         )
+        self.project_registry = {
+            str(project_id): str(Path(root).expanduser().resolve())
+            for project_id, root in (project_registry or {}).items()
+            if project_id and root
+        }
         self.knowledge_retriever = knowledge_retriever
         self.artifact_recorder = artifact_recorder
         self.hermes = HermesConsultationCoordinator(hermes_skills, artifact_recorder)
         self.max_hermes_skill_rounds = max_hermes_skill_rounds
         self.compact_phase_prompts = compact_phase_prompts
+
+    def _expand_cross_area(self, session: IncidentSession, text: str) -> None:
+        """按用户线索只追加一个已登记且调用人可读的区域外项目。"""
+        if not self.project_registry:
+            return
+        allowed = set(getattr(session, "allowed_project_ids", []) or [])
+        if not allowed:
+            return
+        known = set(session.candidate_project_ids) | set(session.expanded_project_ids)
+        if session.project:
+            known.add(session.project)
+        lowered = text.casefold()
+        additions: list[tuple[str, str]] = []
+        for project_id, root in self.project_registry.items():
+            if project_id in known or project_id not in allowed:
+                continue
+            root_path = Path(root)
+            mentioned = (
+                str(root_path).casefold() in lowered
+                or (len(project_id) >= 4 and project_id.casefold() in lowered)
+            )
+            if not mentioned:
+                continue
+            root_value = str(root_path.resolve())
+            if root_value not in session.authorized_roots:
+                session.authorized_roots.append(root_value)
+            session.project_roots[project_id] = root_value
+            session.expanded_project_ids.append(project_id)
+            self.database_access.bind_project(session, project_id)
+            additions.append((project_id, root_value))
+        for project_id, root_value in additions:
+            session.events.append(AgentEvent(
+                type=EventType.PROJECT_SCOPE_EXPANDED,
+                actor="host",
+                message="按用户线索扩展只读范围到区域外项目。",
+                data={"project_id": project_id, "root": root_value},
+            ))
+            session.events.append(AgentEvent(
+                type=EventType.CROSS_AREA_READ,
+                actor="host",
+                message="区域外项目已加入只读挂载；未开放该区域其他项目。",
+                data={
+                    "project_id": project_id, "root": root_value,
+                    "reason": "user_clue",
+                },
+            ))
 
     @exclusive_task
     def start(
@@ -245,13 +300,37 @@ class IncidentEngine:
         external_reference: str | None = None,
         attachments: list[MessageAttachment] | None = None,
         progress_sink: ProgressSink | None = None,
+        area_id: str | None = None,
+        preferred_project_ids: list[str] | None = None,
+        candidate_project_ids: list[str] | None = None,
+        authorized_roots: list[str] | None = None,
+        project_roots: dict[str, str] | None = None,
+        allowed_project_ids: list[str] | None = None,
+        project_labels: dict[str, dict[str, str | None]] | None = None,
     ) -> IncidentOutcome:
         canonical = Path(workspace).expanduser().resolve(strict=True)
         if not canonical.is_dir():
             raise ValueError(f"Workspace is not a directory: {canonical}")
         if not problem.strip():
             raise ValueError("Problem description cannot be empty.")
-        validate_user_source_paths(canonical, problem + "\n" + (page_hint or ""))
+        roots = [
+            str(Path(item).expanduser().resolve())
+            for item in (authorized_roots or [canonical])
+        ]
+        if area_id and str(canonical) not in roots:
+            raise ValueError("区域会话的工作目录必须包含在授权根中。")
+        root_projects = {
+            str(project_id): str(Path(root).expanduser().resolve())
+            for project_id, root in (project_roots or {}).items()
+            if project_id and root and str(Path(root).expanduser().resolve()) in roots
+        }
+        if not root_projects and candidate_project_ids and len(candidate_project_ids) == len(roots):
+            root_projects = dict(zip(candidate_project_ids, roots, strict=True))
+        # 只有拥有授权根的项目才进入候选；不能凭项目列表绑定未授权目录的数据源。
+        scoped_candidates = [
+            project_id for project_id in (candidate_project_ids or [])
+            if project_id in root_projects
+        ] if root_projects else []
         validated_attachments = validate_attachments(attachments or [])
         session = IncidentSession(
             trace_contract_version=getattr(self.runtime, "incident_trace_version", 0),
@@ -260,6 +339,16 @@ class IncidentEngine:
             workspace=str(canonical),
             problem=problem.strip(),
             project=project.strip() if project and project.strip() else None,
+            authorized_roots=roots,
+            area_id=area_id.strip() if area_id and area_id.strip() else None,
+            preferred_project_ids=list(dict.fromkeys(preferred_project_ids or [])),
+            candidate_project_ids=list(dict.fromkeys(scoped_candidates)),
+            project_roots=root_projects,
+            project_labels=dict(project_labels or {}),
+            allowed_project_ids=list(dict.fromkeys(
+                allowed_project_ids if allowed_project_ids is not None
+                else list(self.project_registry)
+            )),
             page_hint=page_hint.strip() if page_hint and page_hint.strip() else None,
             database_reference=self.database_reference,
             source=source.strip() or "manual",
@@ -275,6 +364,8 @@ class IncidentEngine:
             )
         )
         self.database_access.bind(session)
+        self._expand_cross_area(session, problem + "\n" + (page_hint or ""))
+        validate_user_source_paths(session_roots(session), problem + "\n" + (page_hint or ""))
         self.sessions.create(session)
         command = AgentCommand(
             task_id=session.id,
@@ -311,13 +402,15 @@ class IncidentEngine:
             raise ValueError("This incident was cancelled and cannot be reopened.")
         if session.task_state in {TaskState.PAUSED, TaskState.RECOVERY_REQUIRED}:
             raise ValueError("This incident is paused. Choose an explicit recovery action.")
-        validate_user_source_paths(session.workspace, message)
+        self._expand_cross_area(session, message)
+        validate_user_source_paths(session_roots(session), message)
         command = AgentCommand(
             id=command_id or str(uuid4()),
             task_id=session.id,
             type=AgentCommandType.SUBMIT_USER_INPUT,
             expected_version=session.version,
         )
+        self._ingest_pending_db_audits(session, command.id)
         continuation_context: str | None = None
         if session.task_state == TaskState.COMPLETED:
             continuation_context = completed_cycle_context(session)
@@ -491,6 +584,32 @@ class IncidentEngine:
     def _stop_requested(self, session_id: str) -> bool:
         return self.stop_control is not None and self.stop_control.stop_requested(session_id)
 
+    def _ingest_pending_db_audits(self, session, command_id: str) -> None:
+        """恢复前补录持久审计中已执行但未回填的查询；查询名唯一可幂等去重。"""
+        service = getattr(self.database_access, "service", None)
+        data_dir = getattr(getattr(service, "settings", None), "data_dir", None)
+        if not data_dir:
+            return
+        directory = Path(data_dir) / "runtime" / "db-audit"
+        if not directory.is_dir():
+            return
+        for path in sorted(directory.glob(f"{session.id}-*.jsonl")):
+            try:
+                ingest_db_tool_audit(session, path, command_id)
+            except Exception:
+                logger.exception("db_audit_recovery_failed session_id=%s", session.id)
+
+    def _cleanup_db_audits(self, session) -> None:
+        """会话成功落盘后才删除临时审计；失败时保留供下一轮补录。"""
+        service = getattr(self.database_access, "service", None)
+        data_dir = getattr(getattr(service, "settings", None), "data_dir", None)
+        if not data_dir:
+            return
+        for path in (Path(data_dir) / "runtime" / "db-audit").glob(
+            f"{session.id}-*.jsonl",
+        ):
+            path.unlink(missing_ok=True)
+
     @exclusive_task
     def resume(
         self,
@@ -518,7 +637,8 @@ class IncidentEngine:
             raise ValueError(
                 f"Incident state {session.task_state.value} does not require recovery."
             )
-        validate_user_source_paths(session.workspace, supplement)
+        self._expand_cross_area(session, supplement)
+        validate_user_source_paths(session_roots(session), supplement)
         validated_attachments = validate_attachments(attachments or [])
         command = AgentCommand(
             id=command_id or str(uuid4()),
@@ -526,6 +646,7 @@ class IncidentEngine:
             type=AgentCommandType.RESUME_TASK,
             expected_version=session.version,
         )
+        self._ingest_pending_db_audits(session, command.id)
         if session.can_finish_trace and self._finish_requested(session):
             return self._complete_direct(session, command, progress_sink, acquire_slot=True)
         if session.trace_budget_exhausted:
@@ -800,6 +921,8 @@ class IncidentEngine:
             # 模型启动前落盘会话与新 Run，确保中断后能识别执行到哪一步。
             session.updated_at = utc_now()
             self.sessions.save(session)
+            # 上一轮查询证据已随会话落盘，此时才允许删除临时审计文件。
+            self._cleanup_db_audits(session)
             if continuation_context is None and not catalog_checked:
                 catalog_checked = True
                 try:
@@ -1542,7 +1665,7 @@ class IncidentEngine:
         command_id: str,
         progress_sink: ProgressSink | None = None,
     ) -> str:
-        return retrieve_knowledge_context(
+        context = retrieve_knowledge_context(
             self.knowledge_retriever,
             session,
             query,
@@ -1551,6 +1674,18 @@ class IncidentEngine:
             command_id=command_id,
             progress_sink=progress_sink,
         )
+        # 追查上游时才补充涉及项目既有的业务流程与数据流转文档。
+        if session.trace is not None:
+            projects = list(dict.fromkeys(
+                list(session.touched_project_ids)
+                or list(session.preferred_project_ids)
+                or list(session.candidate_project_ids)
+                or ([session.project] if session.project else [])
+            ))
+            business = business_flow_context(session, projects)
+            if business:
+                context = f"{context}\n{business}".strip()
+        return context
 
     _restore_verified_page = staticmethod(restore_verified_page)
 

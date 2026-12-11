@@ -11,10 +11,20 @@ class FileFingerprint(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    path: str = Field(description="工作区内规范化的相对文件路径。")
+    path: str = Field(description="项目内规范化的相对文件路径。")
+    project_id: str | None = Field(default=None, description="文件所属项目；旧任务可为空。")
     state: Literal["present", "missing", "unverified"] = Field(
         description="可读取文件、不存在文件或无法核实的文件。")
     sha256: str | None = Field(default=None, description="普通文件当前内容的宿主指纹。")
+
+
+class ApprovedChange(BaseModel):
+    """一项获批的多项目文件改动；项目与相对路径共同构成唯一写入范围。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    project_id: str | None = None
+    path: str = Field(description="项目内规范化的相对文件路径。")
 
 
 class ApprovalSnapshot(BaseModel):
@@ -28,6 +38,12 @@ class ApprovalSnapshot(BaseModel):
     context_sha256: str = Field(description="任务、周期、用户输入及当前调查上下文指纹。")
     cycle_number: int = Field(description="生成方案所属的任务周期。")
     planned_paths: tuple[str, ...] = Field(description="方案明确列出的可写文件范围。")
+    planned_changes: tuple[ApprovedChange, ...] = Field(
+        default=(), description="按项目区分的获批写入范围；旧快照为空。",
+    )
+    planned_projects: tuple[str, ...] = Field(
+        default=(), description="本方案涉及的实际写入项目。",
+    )
     files: tuple[FileFingerprint, ...] = Field(description="计划文件与当前读取依据的指纹。")
     issues: tuple[str, ...] = Field(default=(), description="需重新分析后才能批准的问题。")
 
@@ -49,4 +65,10 @@ class ImplementationReport(BaseModel):
     reported_only_paths: tuple[str, ...] = Field(
         default=(), description="仅模型报告改动但未获宿主证明的文件。")
     interrupted: bool = Field(default=False, description="实施是否被中断，不能视为整体成功。")
+    project_changed_paths: dict[str, tuple[str, ...]] = Field(
+        default_factory=dict, description="按项目汇总的已观察变化；用于多项目部分完成。",
+    )
+    partial: bool = Field(
+        default=False, description="多项目任务只完成部分项目，不能视为整体成功。",
+    )
     limitations: tuple[str, ...] = Field(default=(), description="观测范围、归属及功能验证限制。")

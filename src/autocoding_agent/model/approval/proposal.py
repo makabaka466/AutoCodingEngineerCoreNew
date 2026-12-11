@@ -21,6 +21,9 @@ class ProposedChange(BaseModel):
     path: NonEmptyText | None = Field(
         default=None, description="修改审批必须提供确切的工作区相对文件路径，不能是目录或通配符。",
     )
+    project_id: str | None = Field(
+        default=None, description="区域任务中该改动所属项目 ID；单项目任务可为空。",
+    )
     area: NonEmptyText
     current: NonEmptyText = Field(description="当前行为，短段落或列表，一项只描述一个改动点。")
     proposed: NonEmptyText = Field(

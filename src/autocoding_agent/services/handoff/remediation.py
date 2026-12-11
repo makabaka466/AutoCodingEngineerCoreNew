@@ -56,6 +56,29 @@ def remediation_brief(incident: IncidentSession, solution_number: int | None) ->
         "assessment": (
             decision.assessment.model_dump(mode="json") if decision.assessment else None
         ),
+        "area_id": incident.area_id,
+        "candidate_project_ids": incident.candidate_project_ids,
+        "preferred_project_ids": incident.preferred_project_ids,
+        "touched_project_ids": incident.touched_project_ids,
+        "expanded_project_ids": incident.expanded_project_ids,
+        "project_roots": incident.project_roots,
+        "evidence_projects": [
+            {
+                "kind": item.kind,
+                "reference": item.reference,
+                "project_id": getattr(item, "project_id", None),
+            }
+            for item in [
+                *(
+                    [*incident.trace.evidence, *incident.trace.root_evidence]
+                    if incident.trace else []
+                ),
+                *(
+                    decision.assessment.evidence
+                    if decision.assessment else []
+                ),
+            ][:12]
+        ],
     }
     if solution_number is not None:
         context["user_selected_solution"] = {
@@ -80,6 +103,7 @@ def remediation_brief(incident: IncidentSession, solution_number: int | None) ->
         "并列明目标效果、影响范围与兼容性/数据/风险、验证计划。"
         "不涉及的影响也请明确说明。不得在用户批准前写文件或执行修复命令；"
         "数据修复SQL仅供审阅，代码修改审批不允许执行数据库写入。"
+        "区域任务当前仅允许只读预览，方案按项目列明文件与证据；写入范围等待显式确认。"
         "批准后只实施已审阅方案，新增修改需重新申请。实施后按现有流程申请验证。\n\n"
         + json.dumps(context, ensure_ascii=False)
     )

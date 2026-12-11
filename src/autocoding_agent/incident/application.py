@@ -36,9 +36,27 @@ from autocoding_agent.ports.structured_runtime import StructuredRuntime
 from autocoding_agent.services.database.datasource import DataSourceService
 from autocoding_agent.services.database.task_access import TaskDatabaseAccess
 from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.services.investigation.project_scope import restrict_to_projects
 from autocoding_agent.services.task.progress import ProgressSink
 from autocoding_agent.workspace_config import WorkspaceConfigStore, WorkspaceProject
 from autocoding_agent.workspace_knowledge import PROJECT_KNOWLEDGE_ROOT
+
+
+def _ordered_candidates(
+    root: str,
+    root_map: dict[str, str],
+    preferred: list[str] | None,
+    candidates: list[str],
+) -> list[str]:
+    """主项目目录对应项目在首位，其次用户勾选的优先项目，再按区域顺序。"""
+    primary = next(
+        (project_id for project_id, path in root_map.items() if path == root), None,
+    )
+    ordered: list[str] = []
+    for project_id in (primary, *(preferred or []), *candidates):
+        if project_id and project_id in root_map and project_id not in ordered:
+            ordered.append(project_id)
+    return ordered
 
 
 class IncidentApplication:
@@ -80,6 +98,60 @@ class IncidentApplication:
         ):
             return GitVersionService(target).sync()
 
+    def _resolve_area_start(
+        self,
+        workspace: str | Path,
+        area_id: str | None,
+        preferred_project_ids: list[str] | None,
+        candidate_project_ids: list[str] | None,
+        authorized_roots: list[str] | None,
+        project_roots: dict[str, str] | None,
+    ) -> tuple[str, list[str], list[str] | None, list[str], dict[str, str]]:
+        """选定主工作目录、只读根、候选项目及项目根映射；主项目只由用户选择决定。"""
+        root = str(Path(workspace).resolve())
+        if not area_id:
+            return root, [root], preferred_project_ids, [], {}
+        if authorized_roots:
+            roots = [str(Path(item).expanduser().resolve()) for item in authorized_roots]
+            if root not in roots:
+                raise ValueError("工作目录不属于已授权的区域项目。")
+            supplied = list(dict.fromkeys(candidate_project_ids or []))
+            root_map = {
+                str(project_id): str(Path(item).expanduser().resolve())
+                for project_id, item in (project_roots or {}).items()
+                if project_id and item and str(Path(item).expanduser().resolve()) in roots
+            }
+            if not root_map and self._data_dir is not None:
+                # 按路径反查项目，避免用候选顺序猜测目录归属。
+                configured = WorkspaceConfigStore(self._data_dir).list_projects()
+                root_map = {
+                    project.id: str(Path(project.path).expanduser().resolve())
+                    for project in configured
+                    if str(Path(project.path).expanduser().resolve()) in roots
+                }
+            candidates = [
+                project_id for project_id in supplied
+                if project_id in root_map and root_map[project_id] in roots
+            ]
+            ordered = _ordered_candidates(root, root_map, preferred_project_ids, candidates)
+            return root, roots, preferred_project_ids, ordered, root_map
+        if self._data_dir is None:
+            raise ValueError("无法解析区域：缺少服务数据目录。")
+        projects, preferred = WorkspaceConfigStore(self._data_dir).resolve_area_selection(
+            area_id, preferred_project_ids,
+        )
+        roots = [str(Path(project.path).expanduser().resolve()) for project in projects]
+        if root not in roots:
+            raise ValueError("工作目录不属于所选区域。")
+        root_map = {
+            project.id: root_value
+            for project, root_value in zip(projects, roots, strict=True)
+        }
+        candidates = _ordered_candidates(
+            root, root_map, preferred, [project.id for project in projects],
+        )
+        return root, roots, preferred, candidates, root_map
+
     def start(
         self,
         workspace: str | Path,
@@ -92,23 +164,57 @@ class IncidentApplication:
         external_reference: str | None = None,
         attachments: list[MessageAttachment] | None = None,
         progress_sink: ProgressSink | None = None,
+        area_id: str | None = None,
+        preferred_project_ids: list[str] | None = None,
+        candidate_project_ids: list[str] | None = None,
+        authorized_roots: list[str] | None = None,
+        project_roots: dict[str, str] | None = None,
+        allowed_project_ids: list[str] | None = None,
     ) -> IncidentOutcome:
         session_id = session_id or str(uuid4())
-        root = str(Path(workspace).resolve())
+        root, roots, preferred, candidates, root_map = self._resolve_area_start(
+            workspace, area_id, preferred_project_ids, candidate_project_ids,
+            authorized_roots, project_roots,
+        )
+        if area_id:
+            primary_project = next(
+                (project_id for project_id, path in root_map.items() if path == root),
+                None,
+            )
+            if project and project in root_map and primary_project and (
+                project != primary_project
+            ):
+                raise ValueError("所选项目与工作目录不属于同一项目。")
+            project = project or primary_project
+        project_labels: dict[str, dict[str, str | None]] = {}
+        if area_id and self._data_dir is not None:
+            try:
+                area = next(
+                    (item for item in WorkspaceConfigStore(self._data_dir).list_areas()
+                     if item.id == area_id),
+                    None,
+                )
+                for binding in area.bindings if area else []:
+                    project_labels[binding.project_id] = {
+                        "alias": binding.alias, "role": binding.role,
+                    }
+            except Exception:
+                project_labels = {}
         configured = root in self._git_targets
         if not configured and self._data_dir is not None:
             configured = any(
                 item.git_remote and str(Path(item.path).resolve()) == root
                 for item in WorkspaceConfigStore(self._data_dir).list_projects()
             )
-        if configured:
-            validate_user_source_paths(workspace, problem + "\n" + (page_hint or ""))
+        if configured and not area_id:
+            # 区域任务可能按用户线索扩展区域外项目，路径校验在扩展后由引擎统一执行。
+            validate_user_source_paths(roots, problem + "\n" + (page_hint or ""))
             try:
-                self.sync_git(workspace, session_id=session_id, progress_sink=progress_sink)
+                self.sync_git(root, session_id=session_id, progress_sink=progress_sink)
             except QueuedTaskStopped:
                 pass  # 保存任务与附件后由调度入口暂停，不丢失排队输入。
         return self._engine.start(
-            workspace,
+            root,
             problem,
             page_hint,
             session_id=session_id,
@@ -117,7 +223,20 @@ class IncidentApplication:
             external_reference=external_reference,
             attachments=attachments,
             progress_sink=progress_sink,
+            area_id=area_id,
+            preferred_project_ids=preferred,
+            candidate_project_ids=candidates,
+            authorized_roots=roots,
+            project_roots=root_map,
+            allowed_project_ids=allowed_project_ids,
+            project_labels=project_labels,
         )
+
+    def restrict_scope(self, session_id: str, allowed_project_ids: list[str]) -> None:
+        """续聊、恢复和重试前按当前权限收缩范围；主项目被撤销时拒绝执行。"""
+        session = self._engine.sessions.load(session_id)
+        if restrict_to_projects(session, allowed_project_ids):
+            self._engine.sessions.save(session)
 
     def send(
         self,
@@ -217,6 +336,7 @@ def build_incident_application(
     knowledge_retriever: KnowledgeRetriever | None = None,
     hermes_skills: HermesSkillService | None = None,
     git_targets: dict[str, GitTarget] | None = None,
+    project_roots: dict[str, str] | None = None,
 ) -> IncidentApplication:
     configured = settings or get_settings()
     configured.data_dir.mkdir(parents=True, exist_ok=True)
@@ -276,5 +396,9 @@ def build_incident_application(
             DataSourceService(configured), selected_database, selected_reference,
         ),
         stop_control=sessions.database,
+        project_registry=project_roots if project_roots is not None else {
+            project.id: str(Path(project.path).resolve())
+            for project in WorkspaceConfigStore(configured.data_dir).list_projects()
+        },
     )
     return IncidentApplication(engine, log_path, recovery_scan, configured.data_dir, git_targets)

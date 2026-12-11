@@ -105,6 +105,13 @@ from autocoding_agent.services.investigation.entry_verification import (
     entry_verification_gaps,
 )
 from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.services.investigation.project_paths import session_roots
+from autocoding_agent.services.investigation.project_scope import (
+    ProjectScope,
+    scope_mounts,
+    scope_prompt,
+    write_scope_mounts,
+)
 from autocoding_agent.services.knowledge.hermes_consultation import (
     HermesConsultationCoordinator,
 )
@@ -223,12 +230,27 @@ class AgentEngine:
         session_id: str | None = None,
         progress_sink: ProgressSink | None = None,
         attachments: list[MessageAttachment] | None = None,
+        area_id: str | None = None,
+        preferred_project_ids: list[str] | None = None,
+        candidate_project_ids: list[str] | None = None,
+        project_roots: dict[str, str] | None = None,
+        authorized_roots: list[str] | None = None,
+        touched_project_ids: list[str] | None = None,
+        expanded_project_ids: list[str] | None = None,
+        approved_write_project_ids: list[str] | None = None,
+        project_labels: dict[str, dict[str, str | None]] | None = None,
     ) -> AgentOutcome:
         canonical = Path(workspace).expanduser().resolve(strict=True)
         if not canonical.is_dir():
             raise ValueError(f"Workspace is not a directory: {canonical}")
+        roots = [
+            str(Path(item).expanduser().resolve())
+            for item in (authorized_roots or [canonical])
+        ]
+        if area_id and str(canonical) not in roots:
+            raise ValueError("区域开发任务的工作目录必须包含在授权根中。")
         if not source_incident_key:
-            validate_user_source_paths(canonical, message)
+            validate_user_source_paths(roots, message)
         if not message.strip():
             raise ValueError("Task message cannot be empty.")
         attachments = validate_attachments(attachments or [])
@@ -237,6 +259,18 @@ class AgentEngine:
             workspace=str(canonical),
             goal=message.strip(),
             project=project.strip() if project and project.strip() else None,
+            area_id=area_id.strip() if area_id and area_id.strip() else None,
+            candidate_project_ids=list(dict.fromkeys(candidate_project_ids or [])),
+            preferred_project_ids=list(dict.fromkeys(preferred_project_ids or [])),
+            project_roots={
+                str(pid): str(Path(root).expanduser().resolve())
+                for pid, root in (project_roots or {}).items() if pid and root
+            },
+            authorized_roots=roots,
+            touched_project_ids=list(dict.fromkeys(touched_project_ids or [])),
+            expanded_project_ids=list(dict.fromkeys(expanded_project_ids or [])),
+            approved_write_project_ids=list(dict.fromkeys(approved_write_project_ids or [])),
+            project_labels=dict(project_labels or {}),
             database_reference=self.database_reference,
             cycle_objective=message.strip(),
             source_incident_key=source_incident_key,
@@ -290,7 +324,7 @@ class AgentEngine:
             raise ValueError("Message cannot be empty.")
         if session.task_state == TaskState.CANCELLED:
             raise ValueError("This task was cancelled and cannot be reopened.")
-        validate_user_source_paths(session.workspace, message)
+        validate_user_source_paths(session_roots(session), message)
         attachments = validate_attachments(attachments or [])
         # 等待审批时收到普通回复，表示用户正在修改原要求，而不是默认批准。
         session.pending_approval = None
@@ -381,6 +415,30 @@ class AgentEngine:
         session.approved_execution = session.pending_approval_snapshot
         session.pending_approval_snapshot = None
         session.pending_approval = None
+        if session.area_id:
+            workspace = str(Path(session.workspace).resolve())
+            primary = next(
+                (project_id for project_id, root in session.project_roots.items()
+                 if str(Path(root).resolve()) == workspace),
+                None,
+            )
+            if primary is None:
+                raise ValueError("区域开发缺少可写主项目，无法开放写入。")
+            planned = list(session.approved_execution.planned_projects)
+            unknown = [item for item in planned if item not in session.project_roots]
+            if unknown:
+                raise ValueError("审批包含未授权的项目，请重新生成方案。")
+            if planned or not session.approved_write_project_ids:
+                # 每次修改审批都按当前方案重算写范围；验证审批保留实施阶段范围。
+                writable = list(dict.fromkeys([primary, *planned]))
+                session.approved_write_project_ids = writable
+                session.events.append(AgentEvent(
+                    type=EventType.PROJECT_ATTRIBUTED,
+                    actor="user",
+                    command_id=command.id,
+                    message="审批确认可写项目；未列入方案的项目保持只读。",
+                    data={"action": "write_scope_approved", "project_ids": writable},
+                ))
         mode = AgentMode.IMPLEMENT if approval.scope == ApprovalScope.MODIFY else AgentMode.VERIFY
         # 写/验证阶段不复用 inspect 的完整工具历史。审批 JSON 与当前任务理解已包含
         # 目标和约束；新会话避免旧读取结果在每次调用中重复计费。历史截图仍按路径挂载，
@@ -394,12 +452,18 @@ class AgentEngine:
                 "visual detail affects the change:\n"
                 + "\n".join(f"- {path}" for path in prior_images)
             )
+        multi_project = len(session.approved_execution.planned_projects) > 1
         message = (
             f"The user approved the requested {approval.scope.value} scope for this task. "
             "Continue from the reviewed proposal and the current repository state. Execute only "
             "the exact proposal and actions the user reviewed. If additional files or "
             "incompatible API/method changes are needed, stop and propose them for review. "
             "Do not execute data repair SQL.\n"
+            + (
+                "This approval spans several projects. Verify each changed project's build or "
+                "tests separately and report results per project; a project without evidence "
+                "remains unverified.\n" if multi_project else ""
+            )
             + approval.model_dump_json(exclude_none=True)
             + image_note
         )
@@ -755,11 +819,24 @@ class AgentEngine:
             pending_message = message_with_attachments(runtime_message, attachments)
         except IncidentAttachmentError as exc:
             return self._fail(session, str(exc), command.id)
+        if (session.area_id and mode != AgentMode.INSPECT
+                and not session.approved_write_project_ids):
+            raise ValueError("区域开发写入需要阶段 9 的多项目审批范围；当前只能只读预览。")
         attachment_dirs = tuple(dict.fromkeys(str(Path(item.path).parent) for item in attachments))
         if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY}:
             attachment_dirs = tuple(dict.fromkeys(
                 (*attachment_dirs, *image_dirs(session)),
             ))[:5]
+        scope = ProjectScope.from_session(session)
+        if mode == AgentMode.INSPECT:
+            additional_scope, root_projects, mounted_roots = scope_mounts(
+                session, scope, list(attachment_dirs), [],
+            )
+        else:
+            additional_scope, root_projects, mounted_roots = write_scope_mounts(
+                session, scope, session.approved_write_project_ids, list(attachment_dirs),
+            )
+        additional_dirs = tuple(additional_scope)
         image_paths = tuple(item.path for item in attachments if item.kind == "image")
         knowledge_context = self._retrieve_knowledge(
             session,
@@ -837,9 +914,11 @@ class AgentEngine:
                         system_prompt=build_phase_prompt(
                             session, mode, self.skills, readable_capability_dir, database_context,
                             self.hermes.catalog_prompt(), knowledge_context,
-                        ),
+                        ) + scope_prompt(session),
                         capability_dir=readable_capability_dir,
-                        additional_dirs=attachment_dirs, attachment_paths=image_paths,
+                        additional_dirs=additional_dirs, attachment_paths=image_paths,
+                        workspace_roots=tuple(mounted_roots),
+                        root_projects=root_projects,
                         new_session_id=new_session_id,
                         run_id=run.id,
                         runtime_event_sink=lambda activity, active_run=run: (

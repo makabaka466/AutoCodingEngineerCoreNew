@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -43,6 +45,7 @@ from autocoding_agent.services.handoff.remediation import (
     validate_remediation,
 )
 from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.services.investigation.project_scope import restrict_to_projects
 from autocoding_agent.services.task.progress import ProgressSink
 from autocoding_agent.skills import SkillRegistry
 from autocoding_agent.workspace_config import WorkspaceConfigStore, WorkspaceProject
@@ -92,8 +95,63 @@ class AgentApplication:
         ):
             return service.sync()
 
+    @staticmethod
+    def _area_publish_projects(session) -> list[tuple[str, str]]:
+        snapshot = getattr(session, "approved_execution", None)
+        report = getattr(session, "implementation_report", None)
+        if snapshot is not None and snapshot.planned_projects:
+            project_ids = list(snapshot.planned_projects)
+        elif report is not None and report.project_changed_paths:
+            project_ids = list(report.project_changed_paths)
+        else:
+            project_ids = list(session.approved_write_project_ids)
+        return [
+            (project_id, str(Path(session.project_roots.get(project_id) or "")))
+            for project_id in project_ids
+            if session.project_roots.get(project_id)
+        ]
+
+    def _area_preview(self, session) -> dict:
+        """区域任务按项目分别预览；一个指纹覆盖所有项目的待推送状态。"""
+        previews = []
+        for project_id, root in self._area_publish_projects(session):
+            service = self.git(root)
+            if service is None:
+                previews.append({
+                    "project_id": project_id, "root": root, "files": [],
+                    "fingerprint": None, "status": "no_remote",
+                })
+                continue
+            with self._engine.scheduler.acquire("git", str(uuid4()), root, write=True):
+                preview = service.preview()
+            previews.append({
+                "project_id": project_id, "root": root,
+                "files": preview["files"], "fingerprint": preview["fingerprint"],
+                "remote": preview["remote"], "branch": preview["branch"],
+                "status": "ready",
+            })
+        ready = [item for item in previews if item["status"] == "ready"]
+        if not ready:
+            raise ValueError("获批项目均未配置 Git 远端。")
+        combined = hashlib.sha256(json.dumps(
+            [(item["project_id"], item["fingerprint"]) for item in previews],
+            sort_keys=True,
+        ).encode()).hexdigest()
+        return {
+            "branch": ready[0]["branch"], "remote": ready[0]["remote"],
+            "head": "", "fingerprint": combined,
+            "files": [
+                f"{item['project_id']}:{path}"
+                for item in previews for path in item["files"]
+            ],
+            "projects": previews,
+            "pending_push": False,
+        }
+
     def git_preview(self, session_id: str) -> dict:
         session = self.get_session(session_id)
+        if session.area_id and session.approved_write_project_ids:
+            return self._area_preview(session)
         service = self.git(session.workspace)
         if service is None:
             raise ValueError("当前项目未配置 Git 远端。")
@@ -105,6 +163,8 @@ class AgentApplication:
             session = self.get_session(session_id)
             if session.task_state.value != "completed":
                 raise ValueError("开发任务完成后才能提交和推送。")
+            if session.area_id and session.approved_write_project_ids:
+                return self._area_publish(session, session_id, summary, fingerprint)
             service = self.git(session.workspace)
             if service is None:
                 raise ValueError("当前项目未配置 Git 远端。")
@@ -112,6 +172,63 @@ class AgentApplication:
                 "development", session_id, session.workspace, write=True,
             ):
                 return service.publish(summary, fingerprint)
+
+    def _area_publish(
+        self, session, session_id: str, summary: str, fingerprint: str,
+    ) -> dict:
+        preview = self._area_preview(session)
+        if fingerprint != preview["fingerprint"]:
+            raise ValueError("待提交文件已变化，请重新查看修改清单。")
+        changed = (
+            session.implementation_report.project_changed_paths
+            if session.implementation_report is not None else {}
+        )
+        if not changed:
+            raise ValueError("缺少按项目的执行核对，拒绝提交。")
+        published, failed, skipped = [], [], []
+        for item in preview["projects"]:
+            project_id = item["project_id"]
+            if item["status"] != "ready":
+                skipped.append({"project_id": project_id, "reason": "未配置 Git 远端"})
+                continue
+            service = self.git(item["root"])
+            reviewed = {path.casefold(): path for path in item["files"]}
+            approved_files = [
+                reviewed[path.casefold()]
+                for path in changed.get(project_id, ())
+                if path.casefold() in reviewed
+            ]
+            if not approved_files:
+                skipped.append({"project_id": project_id, "reason": "本任务没有已核对的文件"})
+                continue
+            with self._engine.scheduler.acquire(
+                "development", session_id, item["root"], write=True,
+            ):
+                try:
+                    result = service.publish(
+                        summary, item["fingerprint"], files=approved_files,
+                    )
+                except Exception as exc:
+                    failed.append({"project_id": project_id, "error": str(exc)})
+                    continue
+            published.append({
+                "project_id": project_id, "commit": result["commit"],
+                "branch": result["branch"], "remote": result["remote"],
+            })
+        if not published:
+            raise ValueError("没有项目可提交：" + json.dumps(
+                failed + skipped, ensure_ascii=False,
+            ))
+        return {
+            "commit": published[0]["commit"],
+            "branch": published[0]["branch"],
+            "remote": published[0]["remote"],
+            "summary": summary,
+            "projects": published,
+            "failed": failed,
+            "skipped": skipped,
+            "partial": bool(failed or skipped),
+        }
 
     def start_incident_remediation(
         self,
@@ -149,6 +266,15 @@ class AgentApplication:
                 ),
                 session_id=session_id,
                 progress_sink=progress_sink,
+                area_id=incident.area_id,
+                preferred_project_ids=incident.preferred_project_ids,
+                candidate_project_ids=incident.candidate_project_ids,
+                project_roots=incident.project_roots,
+                authorized_roots=incident.authorized_roots,
+                touched_project_ids=incident.touched_project_ids,
+                expanded_project_ids=incident.expanded_project_ids,
+                approved_write_project_ids=[],
+                project_labels=incident.project_labels,
             )
 
     def start(
@@ -160,15 +286,23 @@ class AgentApplication:
         session_id: str | None = None,
         attachments: list[MessageAttachment] | None = None,
         progress_sink: ProgressSink | None = None,
+        area_id: str | None = None,
+        preferred_project_ids: list[str] | None = None,
+        candidate_project_ids: list[str] | None = None,
+        project_roots: dict[str, str] | None = None,
+        authorized_roots: list[str] | None = None,
+        touched_project_ids: list[str] | None = None,
+        expanded_project_ids: list[str] | None = None,
+        approved_write_project_ids: list[str] | None = None,
     ) -> AgentOutcome:
         session_id = session_id or str(uuid4())
         git = self.git(workspace)
         if git is not None:
-            validate_user_source_paths(workspace, message)
+            validate_user_source_paths(authorized_roots or workspace, message)
             try:
                 self.sync_git(workspace, session_id=session_id, progress_sink=progress_sink)
             except QueuedTaskStopped:
-                # 仍创建原任务并保存输入；调度入口会消费停止意图，模型不会执行。
+                # 仍创建原任务并保存输入，调度入口会消费停止意图，模型不会执行。
                 pass
         return self._engine.start(
             workspace,
@@ -177,7 +311,21 @@ class AgentApplication:
             session_id=session_id,
             progress_sink=progress_sink,
             attachments=attachments,
+            area_id=area_id,
+            preferred_project_ids=preferred_project_ids,
+            candidate_project_ids=candidate_project_ids,
+            project_roots=project_roots,
+            authorized_roots=authorized_roots,
+            touched_project_ids=touched_project_ids,
+            expanded_project_ids=expanded_project_ids,
+            approved_write_project_ids=approved_write_project_ids,
         )
+
+    def restrict_scope(self, session_id: str, allowed_project_ids: list[str]) -> None:
+        """续聊/恢复前按当前权限收缩范围；主项目被撤销时拒绝执行。"""
+        session = self._engine.sessions.load(session_id)
+        if restrict_to_projects(session, allowed_project_ids):
+            self._engine.sessions.save(session)
 
     def send(
         self,
