@@ -53,6 +53,7 @@ class WorkspaceProject(WorkspaceConfig):
     name: str = Field(description="界面展示名称，允许修改")
     previous_paths: list[str] = Field(default_factory=list, description="旧会话归属匹配路径")
     migrated: bool = Field(default=False, description="是否来自旧版单工作区配置")
+    disabled: bool = Field(default=False, description="迁移后目录不可用而停用；保留历史归属。")
 
     def owns(self, project: str | None, workspace: str) -> bool:
         if project == self.id:
@@ -63,6 +64,35 @@ class WorkspaceProject(WorkspaceConfig):
         return Path(workspace).resolve() in {
             Path(path).resolve() for path in [self.path, *self.previous_paths]
         }
+
+
+class AreaProjectBinding(BaseModel):
+    """项目在某个区域中的角色；项目身份本身保持全局唯一。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    project_id: str = Field(pattern=r"^ace-[a-zA-Z0-9_-]+$")
+    alias: str | None = Field(default=None, max_length=80)
+    role: str | None = Field(default=None, max_length=80)
+    priority: int = Field(default=0, ge=-100, le=100)
+    default_business_source: str | None = None
+    default_menu_source: str | None = None
+
+
+class WorkspaceArea(BaseModel):
+    """区域的候选项目池；同一项目可被多个区域绑定。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    id: str = Field(pattern=r"^ace-area-[a-zA-Z0-9_-]+$")
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=400)
+    bindings: list[AreaProjectBinding] = Field(default_factory=list, max_length=100)
+    shared_knowledge: bool = True
+
+    @property
+    def project_ids(self) -> list[str]:
+        return [binding.project_id for binding in self.bindings]
 
 
 class WorkspaceConfigStore:
@@ -208,6 +238,131 @@ class WorkspaceConfigStore:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def _areas_catalog(self) -> Path:
+        return self.path.with_name("areas.json")
+
+    def list_areas(self) -> list[WorkspaceArea]:
+        catalog = self._areas_catalog()
+        if not catalog.is_file():
+            return []
+        try:
+            return TypeAdapter(list[WorkspaceArea]).validate_json(
+                catalog.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError) as exc:
+            raise WorkspaceConfigError(f"区域配置文件无效：{exc}") from exc
+
+    def save_area(
+        self, name: str, project_ids: list[str], description: str = "",
+        *, area_id: str | None = None,
+        bindings: list[AreaProjectBinding] | None = None,
+    ) -> WorkspaceArea:
+        """保存区域绑定；同一项目可保留在多个区域，删除区域不影响项目。"""
+        name = name.strip()
+        if not name or len(name) > 80 or any(ord(char) < 32 for char in name):
+            raise WorkspaceConfigError("区域名称须为 1–80 个字符，不能包含控制字符。")
+        description = description.strip()
+        if len(description) > 400:
+            raise WorkspaceConfigError("区域说明不能超过 400 个字符。")
+        ordered = list(dict.fromkeys(project_ids))
+        if not ordered:
+            raise WorkspaceConfigError("区域至少绑定一个项目。")
+        known = {project.id for project in self.list_projects()}
+        unknown = [project_id for project_id in ordered if project_id not in known]
+        if unknown:
+            raise WorkspaceConfigError("区域包含不存在的项目，请刷新配置。")
+        areas = self.list_areas()
+        current = next((area for area in areas if area.id == area_id), None)
+        if area_id and current is None:
+            raise WorkspaceConfigError("待修改的区域不存在，请刷新配置。")
+        if any(area.id != area_id and area.name.casefold() == name.casefold() for area in areas):
+            raise WorkspaceConfigError("区域名称已存在。")
+        previous = {binding.project_id: binding for binding in current.bindings} if current else {}
+        supplied = {binding.project_id: binding for binding in (bindings or [])}
+        if set(supplied) - set(ordered):
+            raise WorkspaceConfigError("区域项目角色包含已解绑的项目，请刷新后重试。")
+        area_bindings = [
+            supplied[project_id].model_copy(update={"project_id": project_id})
+            if project_id in supplied
+            else previous.get(project_id, AreaProjectBinding(project_id=project_id))
+            for project_id in ordered
+        ]
+        area = WorkspaceArea(
+            id=current.id if current else f"ace-area-{uuid4().hex}",
+            name=name, description=description, bindings=area_bindings,
+            shared_knowledge=current.shared_knowledge if current else True,
+        )
+        areas = [area if item.id == area.id else item for item in areas]
+        if current is None:
+            areas.append(area)
+        self._save_areas(areas)
+        return area
+
+    def delete_area(self, area_id: str) -> None:
+        areas = self.list_areas()
+        remaining = [area for area in areas if area.id != area_id]
+        if len(remaining) == len(areas):
+            raise WorkspaceConfigError("待删除的区域不存在，请刷新配置。")
+        self._save_areas(remaining)
+
+    def areas_for_project(self, project_id: str) -> list[WorkspaceArea]:
+        return [area for area in self.list_areas() if project_id in area.project_ids]
+
+    def area_roots(self, area_id: str) -> list[Path]:
+        """区域授权的只读根目录；供 Runtime 的 --add-dir 和搜索边界使用。"""
+        roots: list[Path] = []
+        for project in self.area_projects(area_id):
+            root = Path(project.path).expanduser().resolve()
+            if root not in roots:
+                roots.append(root)
+        return roots
+
+    def area_projects(self, area_id: str) -> list[WorkspaceProject]:
+        """按绑定优先级返回候选项目；缺失的项目被跳过，不阻断其余候选。"""
+        area = next((item for item in self.list_areas() if item.id == area_id), None)
+        if area is None:
+            raise WorkspaceConfigError("待查看的区域不存在，请刷新配置。")
+        projects = {project.id: project for project in self.list_projects()}
+        ordered = sorted(area.bindings, key=lambda item: (-item.priority, item.project_id))
+        return [
+            projects[binding.project_id] for binding in ordered
+            if binding.project_id in projects and not projects[binding.project_id].disabled
+        ]
+
+    def resolve_area_selection(
+        self, area_id: str, preferred_project_ids: list[str] | None = None,
+    ) -> tuple[list[WorkspaceProject], list[str]]:
+        """返回候选项目（按优先级）和用户勾选的优先项目；空偏好原样保留。"""
+        projects = self.area_projects(area_id)
+        if not projects:
+            raise WorkspaceConfigError("区域没有可用的项目，请刷新项目配置。")
+        members = {project.id for project in projects}
+        selected = list(dict.fromkeys(preferred_project_ids or []))
+        unknown = [project_id for project_id in selected if project_id not in members]
+        if unknown:
+            raise WorkspaceConfigError("勾选的项目不属于该区域，请刷新后重试。")
+        return projects, selected
+
+    def available_area_projects(self, area_id: str) -> list[WorkspaceProject]:
+        """候选可用性只按项目目录是否存在判断；知识或数据源缺失不阻断调查。"""
+        return [
+            project for project in self.area_projects(area_id)
+            if Path(project.path).expanduser().is_dir()
+        ]
+
+    def _save_areas(self, areas: list[WorkspaceArea]) -> None:
+        catalog = self._areas_catalog()
+        catalog.parent.mkdir(parents=True, exist_ok=True)
+        temporary = catalog.with_name(f".{catalog.name}.{uuid4().hex}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps([area.model_dump() for area in areas], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(temporary, catalog)
+        finally:
+            temporary.unlink(missing_ok=True)
+
 
 class WorkspaceConfigService:
     """Small facade shared by the desktop client and system settings window."""
@@ -239,6 +394,38 @@ class WorkspaceConfigService:
         )
         self.knowledge.ensure_project(project.id)
         return project
+
+    def list_areas(self) -> list[WorkspaceArea]:
+        return self.store.list_areas()
+
+    def save_area(
+        self, name: str, project_ids: list[str], description: str = "",
+        *, area_id: str | None = None,
+        bindings: list[AreaProjectBinding] | None = None,
+    ) -> WorkspaceArea:
+        return self.store.save_area(
+            name, project_ids, description, area_id=area_id, bindings=bindings,
+        )
+
+    def delete_area(self, area_id: str) -> None:
+        self.store.delete_area(area_id)
+
+    def areas_for_project(self, project_id: str) -> list[WorkspaceArea]:
+        return self.store.areas_for_project(project_id)
+
+    def area_projects(self, area_id: str) -> list[WorkspaceProject]:
+        return self.store.area_projects(area_id)
+
+    def resolve_area_selection(
+        self, area_id: str, preferred_project_ids: list[str] | None = None,
+    ) -> tuple[list[WorkspaceProject], list[str]]:
+        return self.store.resolve_area_selection(area_id, preferred_project_ids)
+
+    def available_area_projects(self, area_id: str) -> list[WorkspaceProject]:
+        return self.store.available_area_projects(area_id)
+
+    def area_roots(self, area_id: str) -> list[Path]:
+        return self.store.area_roots(area_id)
 
     def inspect(self) -> WorkspaceConfigState:
         return self.store.load()

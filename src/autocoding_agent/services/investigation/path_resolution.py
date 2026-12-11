@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path, PureWindowsPath
 from typing import Literal
 
@@ -22,8 +23,12 @@ _SOURCE_DIRECTORY = re.compile(
 )
 
 
-def validate_user_source_paths(workspace: str | Path, text: str) -> None:
-    """在调查前校验明确的源码路径；项目根始终由当前任务决定。"""
+def validate_user_source_paths(
+    workspace: str | Path | Sequence[str | Path], text: str,
+) -> None:
+    """在调查前校验明确的源码路径；项目根始终由当前任务的授权根决定。"""
+    roots = _normalize_roots(workspace)
+    primary = roots[0] if roots else Path(".").resolve()
     for line in text.splitlines():
         line = line.strip()
         # 堆栈保存的编译机目录、网页链接都不是用户指定的本地调查入口。
@@ -42,13 +47,12 @@ def validate_user_source_paths(workspace: str | Path, text: str) -> None:
             path = Path(value)
             if not (path.is_absolute() or PureWindowsPath(value).is_absolute()):
                 continue
-            # 不读取外部文件；项目内路径也须留在根目录内（包括 .. 和目录链接）。
-            base = Path(workspace).expanduser().resolve()
+            # 不读取外部文件；项目内路径也须留在授权根内（包括 .. 和目录链接）。
             target = Path(os.path.normpath(path))
-            if not target.is_relative_to(base) or not target.resolve().is_relative_to(base):
+            if not _under_any_root(target, roots):
                 raise ValueError(
                     "源码路径与当前任务不一致，请在项目配置中修改工作目录后新建任务，"
-                    f"或更正这条消息中的路径。\n当前工作目录：{base}\n提供的路径：{path}"
+                    f"或更正这条消息中的路径。\n当前工作目录：{primary}\n提供的路径：{path}"
                 )
 
 
@@ -105,6 +109,31 @@ class NavigationPathResolution(BaseModel):
     )
     conflicts: list[str] = Field(
         default_factory=list, description="不安全路径、多个文件候选或格式冲突的说明。"
+    )
+
+
+def _normalize_roots(value: str | Path | Sequence[str | Path]) -> list[Path]:
+    values = [value] if isinstance(value, (str, Path)) else list(value)
+    roots: list[Path] = []
+    for item in values:
+        if not item:
+            continue
+        try:
+            root = Path(item).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+def _under_any_root(target: Path, roots: list[Path]) -> bool:
+    try:
+        resolved = target.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return any(
+        target.is_relative_to(root) and resolved.is_relative_to(root) for root in roots
     )
 
 
