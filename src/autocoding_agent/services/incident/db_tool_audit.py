@@ -24,7 +24,8 @@ def _records(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     records: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    # 断电可能截断文件末尾的多字节字符；忽略无效字节，保留前面完整的记录行。
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
         try:
             item = json.loads(line)
         except json.JSONDecodeError:

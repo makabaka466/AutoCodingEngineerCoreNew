@@ -193,3 +193,26 @@ def test_failed_tool_query_is_audited_without_evidence(tmp_path: Path) -> None:
     assert session.query_observations[0].error is not None
     assert session.query_evidence == []
     assert any(e.type == EventType.DATABASE_QUERY_FAILED for e in session.events)
+
+
+def test_truncated_audit_still_recovers_complete_record(tmp_path: Path) -> None:
+    session = _session(tmp_path)
+    audit = tmp_path / "audit.jsonl"
+    record = {
+        "kind": "query", "status": "succeeded", "tool": "query", "name": "order_state",
+        "purpose": "核对订单状态", "project_id": "ace-two", "datasource_id": "ds-test",
+        "sql": "SELECT id, status FROM orders WHERE id = :id",
+        "parameters": {"id": "42"}, "max_rows": 100,
+        "source": {"datasource_id": "ds-test", "name": "Test DB",
+                   "environment": "test", "schema_name": "dbo", "database_type": "sqlserver"},
+        "columns": ["id", "status"], "rows": [{"id": 42, "status": "stuck"}],
+        "returned_rows": 1, "truncated": False, "redacted_columns": [],
+    }
+    # 模拟断电：完整记录后追加一个被截断的多字节字符首字节。
+    audit.write_bytes(
+        json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n" + b"\xe8",
+    )
+
+    assert ingest_db_tool_audit(session, audit, "command-1") == 1
+    assert session.query_evidence[0].query_name == "order_state"
+    assert session.query_evidence[0].rows == [{"id": 42, "status": "stuck"}]

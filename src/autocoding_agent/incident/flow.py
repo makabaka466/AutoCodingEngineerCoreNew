@@ -238,6 +238,7 @@ class IncidentEngine:
             for project_id, root in (project_registry or {}).items()
             if project_id and root
         }
+        self._ingested_audits: dict[str, set[str]] = {}
         self.knowledge_retriever = knowledge_retriever
         self.artifact_recorder = artifact_recorder
         self.hermes = HermesConsultationCoordinator(hermes_skills, artifact_recorder)
@@ -604,22 +605,20 @@ class IncidentEngine:
         directory = Path(data_dir) / "runtime" / "db-audit"
         if not directory.is_dir():
             return
+        ingested: set[str] = set()
         for path in sorted(directory.glob(f"{session.id}-*.jsonl")):
             try:
                 ingest_db_tool_audit(session, path, command_id)
+                ingested.add(str(path))
             except Exception:
                 logger.exception("db_audit_recovery_failed session_id=%s", session.id)
+        self._ingested_audits[session.id] = ingested
 
     def _cleanup_db_audits(self, session) -> None:
-        """会话成功落盘后才删除临时审计；失败时保留供下一轮补录。"""
-        service = getattr(self.database_access, "service", None)
-        data_dir = getattr(getattr(service, "settings", None), "data_dir", None)
-        if not data_dir:
-            return
-        for path in (Path(data_dir) / "runtime" / "db-audit").glob(
-            f"{session.id}-*.jsonl",
-        ):
-            path.unlink(missing_ok=True)
+        """会话成功落盘后只删除已确认回填的审计；失败文件保留供下一轮补录。"""
+        ingested = self._ingested_audits.pop(session.id, set())
+        for path_str in ingested:
+            Path(path_str).unlink(missing_ok=True)
 
     @exclusive_task
     def resume(
