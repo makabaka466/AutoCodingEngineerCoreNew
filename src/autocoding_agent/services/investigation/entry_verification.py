@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path, PureWindowsPath
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,6 +10,10 @@ from autocoding_agent.model.investigation.assessment import WorkflowAssessment, 
 from autocoding_agent.model.investigation.entry import InvestigationEntry
 from autocoding_agent.model.task.progress import ProgressPhase
 from autocoding_agent.services.investigation.assessment import bind_assessment
+from autocoding_agent.services.investigation.project_scope import (
+    AmbiguousProjectPath,
+    ProjectScope,
+)
 
 ENTRY_RULES = """## Investigation entry
 Return entry for source/data investigation: page, api, background, code, data or unknown.
@@ -50,21 +54,37 @@ def accept_entry(session: Any, entry: InvestigationEntry, *,
             exclusions.append(historical)
         elif historical.state == "confirmed" and historical.reconsider_excluded:
             exclusions = [item for item in exclusions if not same_target(item, historical)]
-    root = Path(session.workspace).resolve()
+    scope = ProjectScope.from_session(session)
+    normalized: list[str] = []
+    project_ids: list[str] = []
+    invalid = False
     for value in checked.source_paths if checked.state != "excluded" else []:
-        path = Path(value)
         windows = PureWindowsPath(value)
-        if (
-            path.is_absolute()
-            or windows.drive
-            or windows.root
-            or ".." in windows.parts
-            or not (root / path).resolve().is_relative_to(root)
-            or not (root / path).is_file()
-        ):
+        conflict = None
+        if ".." in windows.parts:
+            conflict = "源码路径不存在或不在当前工作区内。"
+        else:
+            try:
+                located = scope.locate(value)
+            except AmbiguousProjectPath:
+                conflict = "同名相对路径存在于多个项目，请提供绝对路径或项目名。"
+            else:
+                if located is None:
+                    conflict = "源码路径不存在或不在授权项目内。"
+                else:
+                    normalized.append(located.relative)
+                    project_ids.append(located.entry.project_id or "")
+        if conflict is not None:
             checked.state = "candidate"
-            checked.conflicts = [*checked.conflicts[:5], "源码路径不存在或不在当前工作区内。"]
+            checked.conflicts = [*checked.conflicts[:5], conflict]
+            invalid = True
             break
+    if checked.state == "excluded":
+        checked.source_project_ids = []
+    else:
+        checked.source_project_ids = [] if invalid else project_ids
+        if not invalid:
+            checked.source_paths = normalized
     # 模型已声明的路径可关联本轮真实 Read；不把“漏填引用”误当成用户没给线索。
     # 仍由 bind_assessment 检查成功记录、当前周期和文件指纹，不认可仅存在的文件。
     references = {item.source_path.replace("\\", "/").casefold()
@@ -74,6 +94,15 @@ def accept_entry(session: Any, entry: InvestigationEntry, *,
         if normalized not in references and len(checked.evidence) < 12:
             checked.evidence.append(WorkflowEvidence(kind="code", reference=value))
             references.add(normalized)
+    for item in checked.evidence:
+        if item.kind != "code":
+            continue
+        try:
+            located = scope.locate(item.source_path)
+        except AmbiguousProjectPath:
+            continue
+        if located is not None:
+            item.project_id = located.entry.project_id
     assessment = WorkflowAssessment(
         phase=ProgressPhase.ANALYZING_REQUEST, reason=checked.reason, evidence=checked.evidence
     )
@@ -182,15 +211,32 @@ def entry_repair_prompt(entry: InvestigationEntry) -> str:
     )
 
 
+def _path_keys(entry: InvestigationEntry) -> set[tuple[str, str]]:
+    projects = entry.source_project_ids
+    return {
+        (
+            projects[index] if index < len(projects) else "",
+            value.replace("\\", "/").casefold(),
+        )
+        for index, value in enumerate(entry.source_paths)
+    }
+
+
 def same_target(left: InvestigationEntry, right: InvestigationEntry) -> bool:
-    """排除记录与重新核验共用同一身份比较，别名不能绕过相同源码路径。"""
-    left_paths = {value.replace("\\", "/").casefold() for value in left.source_paths}
-    right_paths = {value.replace("\\", "/").casefold() for value in right.source_paths}
+    """排除记录与重新核验共用同一身份比较；同名文件不能跨项目互相替代。"""
+    left_keys, right_keys = _path_keys(left), _path_keys(right)
+    if any(left.source_project_ids) and any(right.source_project_ids):
+        paths_match = bool(left_keys & right_keys)
+    else:
+        # 旧记录没有项目归属时沿用路径比较，保持历史排除记录可识别。
+        paths_match = bool(
+            {path for _, path in left_keys} & {path for _, path in right_keys}
+        )
     return bool(
         left.kind == right.kind
         and (
             left.label.casefold() == right.label.casefold()
-            or left_paths & right_paths
+            or paths_match
             or (
                 left.data_object
                 and left.data_object == right.data_object

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from typing import Any
 
 from autocoding_agent.model.incident.session import IncidentSession
@@ -155,6 +156,26 @@ def _prior_samples(
     ]
 
 
+def _scope_payload(session: IncidentSession) -> dict[str, Any] | None:
+    if not session.area_id:
+        return None
+    roots = session.project_roots or {}
+    workspace = str(Path(session.workspace).resolve())
+    primary = next(
+        (project_id for project_id, root in roots.items()
+         if str(Path(root).resolve()) == workspace),
+        None,
+    )
+    return {
+        "area_id": session.area_id,
+        "primary_project_id": primary,
+        "preferred": list(session.preferred_project_ids),
+        "candidates": list(session.candidate_project_ids),
+        "touched": list(session.touched_project_ids),
+        "expanded": list(session.expanded_project_ids),
+    }
+
+
 def build_brief_payload(
     session: IncidentSession, reason: str, *, exclude_latest_sample: bool = True,
 ) -> dict[str, Any]:
@@ -163,6 +184,7 @@ def build_brief_payload(
     cited = _cited_queries(session)
     return {
         "reason": _clip(reason, 300),
+        "scope": _scope_payload(session),
         "problem": _clip(session.problem, 1200),
         "cycle_objective": _clip(session.cycle_objective or "", 1200),
         "entry": _entry_payload(session),
@@ -221,6 +243,7 @@ def _minimal_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "reason": _clip(str(payload.get("reason") or ""), 160),
         "problem": _clip(str(payload.get("problem") or ""), 300),
         "cycle_objective": _clip(str(payload.get("cycle_objective") or ""), 300),
+        "scope": payload.get("scope"),
         "trace": {
             "direct_cause": _clip(str(trace.get("direct_cause") or ""), 300),
             "root_cause": _clip(str(trace.get("root_cause") or ""), 300)

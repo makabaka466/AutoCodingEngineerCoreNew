@@ -46,7 +46,7 @@ def test_successful_tool_query_becomes_host_evidence(tmp_path: Path) -> None:
     audit = tmp_path / "audit.jsonl"
     _write(audit, {
         "kind": "query", "status": "succeeded", "tool": "query", "name": "order_state",
-        "purpose": "核对订单状态", "datasource_id": "ds-test",
+        "purpose": "核对订单状态", "project_id": "ace-two", "datasource_id": "ds-test",
         "sql": "SELECT id, status FROM orders WHERE id = :id",
         "parameters": {"id": "42"}, "max_rows": 100,
         "source": {"datasource_id": "ds-test", "name": "Test DB",
@@ -59,11 +59,66 @@ def test_successful_tool_query_becomes_host_evidence(tmp_path: Path) -> None:
 
     assert session.db_tool_query_calls == 1
     assert session.query_observations[0].query_name == "order_state"
+    assert session.query_observations[0].project_id == "ace-two"
+    assert session.query_evidence[0].project_id == "ace-two"
+    assert "ace-two" in session.touched_project_ids
     assert session.query_evidence[0].rows == [{"id": 42, "status": "stuck"}]
     event = next(e for e in session.events
                  if e.type == EventType.DATABASE_QUERIES_EXECUTED)
     assert event.actor == "host"
     assert event.data["queries"][0]["name"] == "order_state"
+
+
+def test_repeated_ingest_is_idempotent(tmp_path: Path) -> None:
+    session = _session(tmp_path)
+    audit = tmp_path / "audit.jsonl"
+    _write(audit, {
+        "kind": "query", "status": "succeeded", "tool": "query", "name": "order_state",
+        "purpose": "核对订单状态", "project_id": "ace-two", "datasource_id": "ds-test",
+        "sql": "SELECT id, status FROM orders WHERE id = :id",
+        "parameters": {"id": "42"}, "max_rows": 100,
+        "source": {"datasource_id": "ds-test", "name": "Test DB",
+                   "environment": "test", "schema_name": "dbo", "database_type": "sqlserver"},
+        "columns": ["id", "status"], "rows": [{"id": 42, "status": "stuck"}],
+        "returned_rows": 1, "truncated": False, "redacted_columns": [],
+    })
+
+    assert ingest_db_tool_audit(session, audit, "command-1") == 1
+    assert ingest_db_tool_audit(session, audit, "command-2") == 0
+    assert session.db_tool_query_calls == 1
+    assert len(session.query_observations) == 1
+
+
+def test_recovery_ingests_persistent_audit_and_removes_it(tmp_path: Path) -> None:
+    from autocoding_agent.adapters.json_incident_store import JsonIncidentStore
+    from autocoding_agent.incident.engine import IncidentEngine
+
+    session = _session(tmp_path)
+    directory = tmp_path / "runtime" / "db-audit"
+    directory.mkdir(parents=True)
+    audit = directory / f"{session.id}-pending.jsonl"
+    _write(audit, {
+        "kind": "query", "status": "succeeded", "tool": "query", "name": "order_state",
+        "purpose": "核对订单状态", "project_id": "ace-two", "datasource_id": "ds-test",
+        "sql": "SELECT id, status FROM orders WHERE id = :id",
+        "parameters": {"id": "42"}, "max_rows": 100,
+        "source": {"datasource_id": "ds-test", "name": "Test DB",
+                   "environment": "test", "schema_name": "dbo", "database_type": "sqlserver"},
+        "columns": ["id", "status"], "rows": [{"id": 42, "status": "stuck"}],
+        "returned_rows": 1, "truncated": False, "redacted_columns": [],
+    })
+    engine = IncidentEngine(object(), JsonIncidentStore(tmp_path / "tasks"), None)
+    engine.database_access = SimpleNamespace(
+        service=SimpleNamespace(settings=SimpleNamespace(data_dir=tmp_path)),
+    )
+
+    engine._ingest_pending_db_audits(session, "command-resume")
+
+    assert session.query_observations[0].project_id == "ace-two"
+    # 审计保留到会话成功落盘后，避免补录后、保存前断电丢证据。
+    assert audit.exists()
+    engine._cleanup_db_audits(session)
+    assert not audit.exists()
 
 
 def test_tool_audit_is_ingested_even_when_the_turn_interrupts(tmp_path: Path) -> None:

@@ -39,6 +39,21 @@ class AgentSession(BaseModel):
     workspace: str
     goal: str
     project: str | None = None
+    area_id: str | None = None
+    candidate_project_ids: list[str] = Field(default_factory=list)
+    preferred_project_ids: list[str] = Field(default_factory=list)
+    project_roots: dict[str, str] = Field(default_factory=dict)
+    authorized_roots: list[str] = Field(default_factory=list)
+    touched_project_ids: list[str] = Field(default_factory=list)
+    expanded_project_ids: list[str] = Field(default_factory=list)
+    approved_write_project_ids: list[str] = Field(default_factory=list)
+    query_defaults: dict[str, dict[str, str | None]] = Field(
+        default_factory=dict,
+        description="按项目冻结的有效默认源；区域默认优先于项目默认。",
+    )
+    project_labels: dict[str, dict[str, str | None]] = Field(
+        default_factory=dict, description="区域中的项目别名与业务角色。",
+    )
     source_incident_revision: int | None = Field(
         default=None, description="入口契约交接时的诊断快照版本；变更后禁止继续原审批。")
     source_incident_key: str | None = Field(

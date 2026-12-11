@@ -110,34 +110,37 @@ class MenuCatalogService:
         config: MenuCatalogConfig,
         access: TaskDatabaseAccess,
         *,
+        project_id: str | None = None,
+        binding: Any = None,
         refresh: bool = False,
         stop_requested: Callable[[], bool] | None = None,
     ) -> CatalogSnapshot:
         """同一次调用读完有界分页；没有完整目录时返回明确缺口，不做关键词排名。"""
         if stop_requested and stop_requested():
             raise RuntimeInterruptedError("目录读取已停止，未启动下一页查询。")
-        binding = session.database_binding
+        project = project_id or session.project
+        snapshot = binding or session.database_binding
         if (
-            binding is None
-            or not session.project
-            or binding.project != session.project
-            or config.datasource_id not in binding.binding.source_ids
-            or config.datasource_id not in binding.sources
+            snapshot is None
+            or not project
+            or snapshot.project != project
+            or config.datasource_id not in snapshot.binding.source_ids
+            or config.datasource_id not in snapshot.sources
             or access.service is None
         ):
             raise ValueError("菜单目录需要明确的项目绑定数据源，不使用旧全局连接。")
         # 命中缓存也要重新核对授权、环境和连接指纹，不能靠旧缓存跨过配置漂移检查。
-        if access.service.snapshot(session.project) != binding:
+        if access.service.snapshot(project) != snapshot:
             raise ValueError("菜单数据源授权或配置已变化，请核对后新建任务。")
-        source = binding.sources[config.datasource_id]
+        source = snapshot.sources[config.datasource_id]
         if source.database_type not in {"sqlserver", "oracle"}:
             raise ValueError("菜单目录仅支持项目绑定的 SQL Server 或 Oracle 数据源。")
+        # 共享菜单源按数据源、连接指纹、查询和过滤条件去重，不按项目或工作区分键。
         key = hashlib.sha256(
             json.dumps(
                 {
-                    "project": session.project,
-                    "workspace": str(Path(session.workspace).resolve()),
-                    "binding": binding.model_dump(mode="json"),
+                    "source": source.model_dump(mode="json"),
+                    "fingerprint": snapshot.fingerprints.get(config.datasource_id),
                     "config": config.model_dump(mode="json"),
                 },
                 ensure_ascii=False,
@@ -184,6 +187,7 @@ class MenuCatalogService:
                 name=f"ace_menu_catalog_{position}",
                 purpose="读取所选项目的菜单目录导航字段。",
                 datasource_id=config.datasource_id,
+                project_id=project,
                 sql=(
                     "SELECT menu_id, menu_name, menu_path FROM ("
                     "SELECT ace_menu.menu_id, ace_menu.menu_name, ace_menu.menu_path, "

@@ -41,6 +41,13 @@ class RuntimeTurn(BaseModel):
     permission_mode: str = "dontAsk"
     capability_dir: str | None = None
     additional_dirs: list[str] = Field(default_factory=list, max_length=5)
+    workspace_roots: list[str] = Field(
+        default_factory=list,
+        description="本任务可归属的项目根；workspace 为首个，其余按授权顺序。",
+    )
+    root_projects: dict[str, str] = Field(
+        default_factory=dict, description="规范根目录到项目 ID 的映射，用于证据归属。",
+    )
     attachment_paths: list[str] = Field(default_factory=list, max_length=5)
     environment: dict[str, str] = Field(
         default_factory=dict,

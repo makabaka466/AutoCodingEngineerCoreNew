@@ -27,6 +27,7 @@ from autocoding_agent.services.investigation.entry_verification import (
     accept_entry,
     entry_verification_gaps,
 )
+from autocoding_agent.services.investigation.project_paths import session_roots
 
 # 旧任务没有结构化的历史写入目标。这两个线索只用于决定是否补问模型，不能作为原因证据。
 _WHERE_WRITTEN = re.compile(
@@ -279,7 +280,7 @@ def separate_related_pages(
         for listed in decision.page.source_paths.copy():
             if listed.replace("\\", "/").casefold() != path:
                 continue
-            fingerprint = read_fingerprint(session.workspace, listed)
+            fingerprint = read_fingerprint(session_roots(session), listed)
             if fingerprint and any(
                 str(e.data.get("path", "")).replace("\\", "/").casefold() == path
                 and e.data.get("content_sha256") == fingerprint for e in reads

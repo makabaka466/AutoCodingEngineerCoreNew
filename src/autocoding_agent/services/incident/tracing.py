@@ -30,6 +30,10 @@ from autocoding_agent.services.incident.write_origin import (
 )
 from autocoding_agent.services.investigation.assessment import bind_assessment, cycle_events
 from autocoding_agent.services.investigation.entry_verification import same_target
+from autocoding_agent.services.investigation.project_scope import (
+    AmbiguousProjectPath,
+    ProjectScope,
+)
 
 # 单条用户命令内，为提前提交结论补做的模型调用额度。正常的工具调查使用原有预算。
 MAX_TRACE_MODEL_FOLLOWUPS = 3
@@ -43,7 +47,7 @@ def _resolves_previous_gap(session: IncidentSession, decision: IncidentDecision,
     resolution = decision.trace.gap_resolution
     if not resolution or resolution.gap != session.trace.next_step:
         return False
-    workspace = Path(session.workspace).resolve()
+    scope = ProjectScope.from_session(session)
     for item in citations:
         if not item.verified:
             continue
@@ -53,8 +57,14 @@ def _resolves_previous_gap(session: IncidentSession, decision: IncidentDecision,
                     or Path(ref) != Path(item.source_path)):
                 continue
             try:
-                file = (workspace / item.source_path).resolve()
-                if not file.is_relative_to(workspace) or file.stat().st_size > 4 * 1024 * 1024:
+                located = scope.locate(item.source_path)
+            except AmbiguousProjectPath:
+                continue
+            if located is None:
+                continue
+            try:
+                file = located.path
+                if file.stat().st_size > 4 * 1024 * 1024:
                     continue
                 with file.open("rb") as source:
                     # 识别显式注释块，避免将旧版注释掉的 throw 当作实际执行分支。
@@ -89,6 +99,17 @@ def _resolves_previous_gap(session: IncidentSession, decision: IncidentDecision,
     return False
 
 
+def _binding_for_project(session: IncidentSession, project_id: str | None):
+    if project_id:
+        bindings = getattr(session, "project_bindings", {}) or {}
+        if project_id in bindings:
+            return bindings[project_id]
+        if project_id == session.project:
+            return session.database_binding
+        return None
+    return session.database_binding
+
+
 def _trace_evidence(session: IncidentSession, decision: IncidentDecision
                     ) -> tuple[list[WorkflowEvidence], list[WorkflowEvidence]]:
     trace = decision.trace
@@ -107,11 +128,14 @@ def _trace_evidence(session: IncidentSession, decision: IncidentDecision
         if item.kind == "query"
     ]
     if query_refs:
-        bound_sources = session.database_binding
         for original, item in query_refs:
             matches = [
-                (event.id, (row.get("source") or {}).get("datasource_id")
-                 or row.get("datasource_id"))
+                (
+                    event.id,
+                    (row.get("source") or {}).get("datasource_id")
+                    or row.get("datasource_id"),
+                    row.get("project_id") or session.project,
+                )
                 for event in cycle_events(session)
                 if event.type == EventType.DATABASE_QUERIES_EXECUTED and event.actor == "host"
                 and event.data.get("query_stage") == "business_data"
@@ -119,15 +143,28 @@ def _trace_evidence(session: IncidentSession, decision: IncidentDecision
                 if row.get("query_name", row.get("name")) == item.reference
                 and row.get("status", "succeeded") == "succeeded" and not row.get("catalog_info")
             ]
-            sources = {source for _, source in matches}
+            sources = {(source, project_id) for _, source, project_id in matches}
             # 同一名称的两次查询可能使用不同业务键。按宿主事件定位具体那次查询。
             event_id = original.event_id or item.event_id
-            unique = sum(candidate_id == event_id for candidate_id, _ in matches) == 1
+            unique = sum(candidate_id == event_id for candidate_id, _, _ in matches) == 1
             unambiguous = (original.event_id or len(matches) == 1
                            or session.trace_contract_version < 2)
-            source_ok = (len(sources) == 1 and (
-                decision.entry.kind != "data" or decision.entry.data_source in sources
-            ) and (not bound_sources or sources.issubset(bound_sources.binding.source_ids)))
+            model_project = original.project_id or item.project_id
+            source_ok = len(sources) == 1 and (
+                not model_project or model_project in {
+                    project_id for _, _, project_id in matches
+                }
+            ) and (
+                decision.entry.kind != "data" or decision.entry.data_source in {
+                    source for source, _ in sources
+                }
+            )
+            if source_ok:
+                source, project_id = next(iter(sources))
+                binding = _binding_for_project(session, project_id)
+                source_ok = binding is None or source in binding.binding.source_ids
+                if source_ok:
+                    item.project_id = project_id
             item.verified = bool(unique and unambiguous and source_ok)
             item.event_id = event_id if item.verified else None
     return checked[:len(trace.evidence)], checked[len(trace.evidence):]

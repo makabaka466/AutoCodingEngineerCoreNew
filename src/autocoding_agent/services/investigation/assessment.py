@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,15 @@ from autocoding_agent.model.investigation.assessment import (
     TaskAnalysis,
     WorkflowAssessment,
 )
+from autocoding_agent.model.task.event import AgentEvent, EventType
 from autocoding_agent.model.task.progress import ProgressPhase
+from autocoding_agent.services.investigation.project_paths import (
+    read_fingerprint as _read_fingerprint,
+)
+from autocoding_agent.services.investigation.project_scope import (
+    AmbiguousProjectPath,
+    ProjectScope,
+)
 
 WORKFLOW_RULES = """## Advancement
 In inspect mode Bash is limited to read-only `git status/diff/log/show/blame/ls-files/rev-parse`
@@ -59,18 +67,22 @@ def task_analysis_context(session: Any) -> str:
             + analysis.model_dump_json(exclude_defaults=True) + "\n")
 
 
-def read_fingerprint(workspace: str, reference: str) -> str | None:
-    """只计算工作区内小型普通文件的指纹，不保存正文、不读取工作区外文件。"""
-    root = Path(workspace).resolve()
-    try:
-        target = (root / reference).resolve()
-        if not target.is_relative_to(root) or not target.is_file():
-            return None
-        if target.stat().st_size > 4 * 1024 * 1024:
-            return None
-        return hashlib.sha256(target.read_bytes()).hexdigest()
-    except (OSError, ValueError):
+def read_fingerprint(
+    workspace: str | Path | Sequence[str | Path], reference: str,
+) -> str | None:
+    """只计算授权根内小型普通文件的指纹，不保存正文、不读取根目录外文件。"""
+    return _read_fingerprint(workspace, reference)
+
+
+def _event_absolute(
+    scope: ProjectScope, path: Any, project_id: str | None,
+) -> str | None:
+    if not isinstance(path, str) or not path or path.startswith("<"):
         return None
+    if Path(path).is_absolute():
+        return path
+    root = scope.root_for_project(project_id) or scope.primary_root
+    return str(Path(root) / path)
 
 
 def cycle_events(session: Any) -> list[Any]:
@@ -100,35 +112,74 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
     for index, event in enumerate(events):
         if event.type.value == "state_transitioned" and event.data.get("to") == "implementing":
             validation_start = index + 1
+    scope = ProjectScope.from_session(session)
     for item in assessment.evidence:
         item.event_id, item.verified = None, False
-        source_path = item.source_path.replace("\\", "/").casefold() if item.kind == "code" else ""
+        located = None
+        model_project = item.project_id
+        if item.kind == "code":
+            reference = item.source_path
+            if model_project:
+                # 模型声明的项目必须先在该项目内成立；不得回退到同名文件所在的其他项目。
+                located = scope.locate_for_project(model_project, reference)
+            else:
+                try:
+                    located = scope.locate(reference)
+                except AmbiguousProjectPath:
+                    located = None
+            if located is not None:
+                model_project = located.entry.project_id
         eligible = events[validation_start:] if item.kind == "validation" else events
         for event in reversed(eligible):
             data = event.data
             if item.kind == "query":
-                matched = event.type.value == "database_queries_executed" and any(
-                    row.get("query_name", row.get("name")) == item.reference
-                    and row.get("status", "succeeded") == "succeeded"
-                    # 菜单目录只提供导航线索；新获取或缓存命中都不是业务根因证据。
-                    and row.get("catalog_info") is None
-                    and (business_source is None or (
-                        data.get("query_stage") in {None, "business_data"}
-                        and ((row.get("source") or {}).get("datasource_id")
-                             or row.get("datasource_id")) == business_source
-                    ))
-                    for row in data.get("queries", [])
-                )
-            elif item.kind == "code":
+                matches: list[dict] = []
+                for row in data.get("queries", []):
+                    if (row.get("query_name", row.get("name")) != item.reference
+                            or row.get("status", "succeeded") != "succeeded"
+                            # 菜单目录只提供导航线索；新获取或缓存命中都不是业务根因证据。
+                            or row.get("catalog_info") is not None):
+                        continue
+                    if business_source is not None and (
+                        data.get("query_stage") not in {None, "business_data"}
+                        or ((row.get("source") or {}).get("datasource_id")
+                            or row.get("datasource_id")) != business_source
+                    ):
+                        continue
+                    row_project = row.get("project_id")
+                    if model_project and row_project and row_project != model_project:
+                        continue
+                    if model_project and not row_project and len(scope.entries) > 1:
+                        continue
+                    matches.append(row)
+                projects = {row.get("project_id") for row in matches}
                 matched = (
-                    event.type.value == "tool_finished"
+                    event.type.value == "database_queries_executed"
+                    and event.actor == "host"
+                    and len(matches) == 1
+                    and (model_project is not None or len(projects) == 1)
+                )
+                matched_row = matches[0] if matched else None
+            elif item.kind == "code":
+                event_project = data.get("project_id")
+                event_path = _event_absolute(scope, data.get("path"), event_project)
+                project_match = (
+                    (model_project == event_project)
+                    if model_project and event_project
+                    else (not model_project or len(scope.entries) == 1)
+                )
+                matched = (
+                    located is not None
+                    and event.type.value == "tool_finished"
                     and str(data.get("tool_name", "")).casefold() == "read"
                     and not data.get("is_error", True)
-                    and str(data.get("path", "")).replace("\\", "/").casefold()
-                    == source_path
+                    and event_path is not None
+                    and Path(event_path).resolve() == located.path
+                    and project_match
                     and data.get("content_sha256") is not None
-                    and data["content_sha256"]
-                    == read_fingerprint(session.workspace, data["path"])
+                    and data["content_sha256"] == read_fingerprint(
+                        located.entry.root, located.relative,
+                    )
                 )
             else:
                 matched = (
@@ -141,7 +192,19 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
             if matched:
                 if item.kind == "code":
                     item.reference = data["path"]
+                    item.project_id = data.get("project_id") or model_project
+                elif item.kind == "query":
+                    item.project_id = matched_row.get("project_id") or model_project
                 item.event_id, item.verified = event.id, True
+                if item.project_id:
+                    touched = getattr(session, "touched_project_ids", None)
+                    if isinstance(touched, list) and item.project_id not in touched:
+                        touched.append(item.project_id)
+                        session.events.append(AgentEvent(
+                            type=EventType.PROJECT_ATTRIBUTED, actor="host",
+                            message="证据归属到项目。",
+                            data={"project_id": item.project_id, "kind": item.kind},
+                        ))
                 break
 
     requested_result = assessment.result

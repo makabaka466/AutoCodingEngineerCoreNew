@@ -36,11 +36,42 @@ def _redact(value: object) -> str:
     return redact_artifact_text(str(value))[0]
 
 
-def _load_binding(path: Path) -> TaskDataSources:
+def _load_catalog(
+    path: Path,
+) -> tuple[str | None, dict[str, TaskDataSources], dict[str, dict[str, str | None]]]:
+    """兼容旧单项目快照和多项目目录快照；默认源由宿主冻结后随快照下发。"""
     try:
-        return TaskDataSources.model_validate_json(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise _ToolError(f"任务数据源快照不可用：{_redact(exc)}") from exc
+    try:
+        if isinstance(payload, dict) and "projects" in payload:
+            primary = payload.get("primary_project") or None
+            projects = {
+                str(project_id): TaskDataSources.model_validate(item)
+                for project_id, item in (payload.get("projects") or {}).items()
+            }
+            if not projects:
+                raise ValueError("空项目目录")
+            defaults = {
+                str(project_id): dict(item)
+                for project_id, item in (payload.get("query_defaults") or {}).items()
+                if project_id in projects and isinstance(item, dict)
+            }
+            return primary, projects, defaults
+        snapshot = TaskDataSources.model_validate(payload)
+        return snapshot.project, {snapshot.project: snapshot}, {}
+    except (TypeError, ValueError) as exc:
+        raise _ToolError(f"任务数据源快照不可用：{_redact(exc)}") from exc
+
+
+def _select_project(
+    primary: str | None, projects: dict[str, TaskDataSources], project: str | None,
+) -> tuple[str, TaskDataSources]:
+    selected = project or primary or next(iter(projects), None)
+    if not selected or selected not in projects:
+        raise _ToolError("该项目不在本任务授权范围，请先确认 area 与项目。")
+    return selected, projects[selected]
 
 
 def _record(audit_path: Path, record: dict[str, Any]) -> None:
@@ -69,8 +100,10 @@ def _query_count(records: Sequence[dict[str, Any]]) -> int:
 
 
 def _source(
-    snapshot: TaskDataSources, datasource_id: str | None,
+    snapshot: TaskDataSources, datasource_id: str | None, default: str | None = None,
 ) -> DataSourceDefinition:
+    if datasource_id is None:
+        datasource_id = default
     if datasource_id is None:
         datasource_id = snapshot.binding.business_default
         if datasource_id is None and len(snapshot.binding.source_ids) == 1:
@@ -110,7 +143,14 @@ def _json_print(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _sources(snapshot: TaskDataSources) -> dict[str, Any]:
+def _sources(
+    snapshot: TaskDataSources, defaults: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
+    effective = {
+        "business": (defaults or {}).get("business")
+        or snapshot.binding.business_default,
+        "menu": (defaults or {}).get("menu") or snapshot.binding.menu_default,
+    }
     return {
         "ok": True,
         "tool": "sources",
@@ -118,17 +158,41 @@ def _sources(snapshot: TaskDataSources) -> dict[str, Any]:
             source.model_dump()
             for source in snapshot.sources.values()
         ],
-        "defaults": {
-            "business": snapshot.binding.business_default,
-            "menu": snapshot.binding.menu_default,
-        },
+        "defaults": effective,
     }
 
 
-def _tables(
-    settings: Settings, snapshot: TaskDataSources, args: argparse.Namespace,
+def _project_sources(
+    primary: str | None,
+    projects: dict[str, TaskDataSources],
+    defaults: dict[str, dict[str, str | None]] | None = None,
 ) -> dict[str, Any]:
-    source = _source(snapshot, args.datasource)
+    selected = primary if primary in projects else next(iter(projects))
+    payload = _sources(projects[selected], (defaults or {}).get(selected))
+    payload.update({
+        "primary_project": selected,
+        "projects": [
+            {
+                "project_id": project_id,
+                "sources": [source.model_dump() for source in snapshot.sources.values()],
+                "defaults": _sources(
+                    snapshot, (defaults or {}).get(project_id),
+                )["defaults"],
+            }
+            for project_id, snapshot in projects.items()
+        ],
+    })
+    return payload
+
+
+def _tables(
+    settings: Settings,
+    snapshot: TaskDataSources,
+    args: argparse.Namespace,
+    project: str,
+    default: str | None = None,
+) -> dict[str, Any]:
+    source = _source(snapshot, args.datasource, default)
     schema_name = (args.schema or source.schema_name or "").strip()
     parameters: dict[str, Any] = {}
     filters: list[str] = []
@@ -166,16 +230,20 @@ def _tables(
         )
     query = DataQuery(
         name="ace_tables", purpose="列出当前数据源的业务表和视图。",
-        datasource_id=source.datasource_id, sql=sql, parameters=parameters,
-        max_rows=args.max_rows,
+        datasource_id=source.datasource_id, project_id=project, sql=sql,
+        parameters=parameters, max_rows=args.max_rows,
     )
     return _result_payload(_execute(settings, snapshot, query), tool="tables")
 
 
 def _describe(
-    settings: Settings, snapshot: TaskDataSources, args: argparse.Namespace,
+    settings: Settings,
+    snapshot: TaskDataSources,
+    args: argparse.Namespace,
+    project: str,
+    default: str | None = None,
 ) -> dict[str, Any]:
-    source = _source(snapshot, args.datasource)
+    source = _source(snapshot, args.datasource, default)
     schema_name = (args.schema or source.schema_name or "").strip()
     if not schema_name:
         raise _ToolError("请指定 schema（数据源配置中的 schema_name 为空）。")
@@ -193,7 +261,7 @@ def _describe(
         )
     query = DataQuery(
         name="ace_describe", purpose=f"核对表 {schema_name}.{args.table} 的列结构。",
-        datasource_id=source.datasource_id, sql=sql,
+        datasource_id=source.datasource_id, project_id=project, sql=sql,
         parameters={"schema": schema_name, "table": args.table},
         max_rows=args.max_rows,
     )
@@ -201,9 +269,13 @@ def _describe(
 
 
 def _query(
-    settings: Settings, snapshot: TaskDataSources, args: argparse.Namespace,
+    settings: Settings,
+    snapshot: TaskDataSources,
+    args: argparse.Namespace,
+    project: str,
+    default: str | None = None,
 ) -> QueryResult:
-    source = _source(snapshot, args.datasource)
+    source = _source(snapshot, args.datasource, default)
     parameters: dict[str, str] = {}
     for item in args.param or []:
         key, separator, value = item.partition("=")
@@ -212,8 +284,8 @@ def _query(
         parameters[key.strip()] = value
     query = DataQuery(
         name=args.name, purpose=args.purpose or "核对异常相关的业务数据。",
-        datasource_id=source.datasource_id, sql=args.sql, parameters=parameters,
-        max_rows=args.max_rows,
+        datasource_id=source.datasource_id, project_id=project,
+        sql=args.sql, parameters=parameters, max_rows=args.max_rows,
     )
     return _execute(settings, snapshot, query)
 
@@ -229,18 +301,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     sub.add_parser("sources")
     tables = sub.add_parser("tables")
+    tables.add_argument("--project")
     tables.add_argument("--datasource")
     tables.add_argument("--schema")
     tables.add_argument("--like", help="SQL LIKE pattern，例如 %%order%%")
     tables.add_argument("--max-rows", type=int, default=DEFAULT_QUERY_MAX_ROWS)
 
     describe = sub.add_parser("describe")
+    describe.add_argument("--project")
     describe.add_argument("--datasource")
     describe.add_argument("--schema")
     describe.add_argument("--table", required=True)
     describe.add_argument("--max-rows", type=int, default=DEFAULT_QUERY_MAX_ROWS)
 
     query = sub.add_parser("query")
+    query.add_argument("--project")
     query.add_argument("--datasource")
     query.add_argument("--name", required=True)
     query.add_argument("--purpose")
@@ -252,18 +327,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if hasattr(args, "max_rows"):
         args.max_rows = max(1, min(args.max_rows, DEFAULT_QUERY_MAX_ROWS))
     audit_path = Path(args.audit)
+    project: str | None = None
     try:
-        snapshot = _load_binding(Path(args.binding))
+        primary, projects, defaults = _load_catalog(Path(args.binding))
         # 子进程工作目录是目标项目，不能读取该项目的 .env 覆盖宿主配置。
         settings = Settings(_env_file=None, data_dir=Path(args.data_dir))
         records = _read_audit(audit_path)
         if args.command == "sources":
-            _json_print(_sources(snapshot))
+            _json_print(_project_sources(primary, projects, defaults))
             return 0
+        project, snapshot = _select_project(primary, projects, args.project)
+        project_default = (defaults.get(project) or {}).get("business")
         if args.command == "tables":
-            payload = _tables(settings, snapshot, args)
+            payload = _tables(settings, snapshot, args, project, project_default)
         elif args.command == "describe":
-            payload = _describe(settings, snapshot, args)
+            payload = _describe(settings, snapshot, args, project, project_default)
         else:
             if _query_count(records) >= args.max_queries:
                 raise _ToolError(
@@ -282,13 +360,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if args.name in used_names:
                 raise _ToolError("查询名已被使用；请为本次查询选择唯一的 --name。")
-            result = _query(settings, snapshot, args)
+            result = _query(settings, snapshot, args, project, project_default)
             payload = _result_payload(result, tool="query")
             _record(audit_path, {
                 "kind": _QUERY_KIND,
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "status": "succeeded",
                 "tool": "query",
+                "project_id": project,
                 "name": args.name,
                 "purpose": args.purpose or "核对异常相关的业务数据。",
                 "datasource_id": args.datasource,
@@ -312,6 +391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "status": "succeeded",
                 "tool": args.command,
+                "project_id": project,
                 "returned_rows": payload.get("returned_rows", 0),
             })
         _json_print(payload)
@@ -324,6 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "status": "failed",
                 "tool": "query",
+                "project_id": project,
                 "name": args.name,
                 "purpose": args.purpose or "核对异常相关的业务数据。",
                 "datasource_id": args.datasource,

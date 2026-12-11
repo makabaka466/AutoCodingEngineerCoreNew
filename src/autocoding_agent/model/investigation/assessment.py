@@ -43,6 +43,9 @@ class WorkflowEvidence(BaseModel):
         description="证据来源：已读源码、已执行查询或验证命令。"
     )
     reference: str = Field(min_length=1, description="源码相对路径、查询名称或工具调用 ID。")
+    project_id: str | None = Field(
+        default=None, description="源码或查询归属的项目；单项目任务可为空。"
+    )
     event_id: str | None = Field(default=None, description="宿主绑定的实际操作事件 ID。")
     verified: bool = Field(default=False, description="宿主是否找到本轮成功操作记录。")
 

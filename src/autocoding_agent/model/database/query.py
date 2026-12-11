@@ -46,6 +46,10 @@ class DataQuery(BaseModel):
     datasource_id: str | None = Field(
         default=None, description="Authorized project datasource ID. Required when ambiguous.",
     )
+    project_id: str | None = Field(
+        default=None,
+        description="查询归属的项目 ID；区域任务可指定，省略时使用主项目绑定。",
+    )
     query_kind: Literal["sql", "menu_catalog", "procedure_definition"] = Field(
         default="sql", description="查询业务数据、菜单目录或 SQL Server 存储过程定义。"
     )
@@ -120,6 +124,7 @@ class QueryEvidenceSnapshot(BaseModel):
     event_id: str
     cycle_number: int = Field(ge=1)
     query_name: str
+    project_id: str | None = None
     sql_fingerprint: str
     source_object: str | None = Field(
         default=None, description="可从单表原字段查询明确识别的对象，旧样本或复杂查询可为空。"
@@ -144,6 +149,7 @@ class QueryObservation(BaseModel):
     """Persisted audit metadata; raw database rows are intentionally excluded."""
 
     query_name: str
+    project_id: str | None = None
     definition_info: dict[str, Any] | None = None
     source: QuerySource | None = None
     datasource_id: str | None = None

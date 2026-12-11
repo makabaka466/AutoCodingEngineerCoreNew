@@ -20,6 +20,9 @@ class InvestigationEntry(BaseModel):
     source_paths: list[str] = Field(
         default_factory=list, max_length=12, description="工作区相对源码路径；数据调查可为空。"
     )
+    source_project_ids: list[str] = Field(
+        default_factory=list, max_length=12, description="与 source_paths 对齐的项目 ID。"
+    )
     data_source: str | None = Field(default=None, description="数据对象所属的项目绑定数据源 ID。")
     data_object: str | None = Field(
         default=None, description="用户线索对应的数据库对象，可包含 schema。"

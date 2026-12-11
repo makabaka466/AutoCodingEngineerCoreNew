@@ -70,8 +70,47 @@ class IncidentSession(BaseModel):
     workspace: str
     problem: str
     project: str | None = None
+    authorized_roots: list[str] = Field(
+        default_factory=list, description="区域授权的只读根快照；为空时仅 workspace 可用。"
+    )
+    project_roots: dict[str, str] = Field(
+        default_factory=dict, description="候选项目 ID 到规范根目录的映射；跨区扩展只增不减地追加。"
+    )
+    area_id: str | None = None
+    preferred_project_ids: list[str] = Field(
+        default_factory=list, description="用户勾选的优先项目；空列表表示自动判断，不是权限边界。"
+    )
+    candidate_project_ids: list[str] = Field(
+        default_factory=list, description="本次可调查的区域成员快照，按优先级排序。"
+    )
+    touched_project_ids: list[str] = Field(
+        default_factory=list, description="宿主按真实读取和查询归属的项目；可跨区域扩展。"
+    )
+    expanded_project_ids: list[str] = Field(
+        default_factory=list, description="经核准加入任务的区域外项目。"
+    )
+    allowed_project_ids: list[str] = Field(
+        default_factory=list, description="调用人可扩展的区域外项目 ID；空表示不允许跨区。"
+    )
+    # 旧版本逐次确认字段；绑定即授权后不再读写，仅保留以兼容已保存的会话。
+    cross_area_query_approvals: list[str] = Field(default_factory=list)
+    cross_area_query_denials: list[str] = Field(default_factory=list)
+    pending_cross_area: dict[str, Any] | None = Field(default=None)
+    approved_write_project_ids: list[str] = Field(
+        default_factory=list, description="由当前有效审批快照推导的可写项目。"
+    )
     page_hint: str | None = None
     database_binding: TaskDataSources | None = None
+    project_bindings: dict[str, TaskDataSources] = Field(
+        default_factory=dict, description="候选项目各自冻结的数据源绑定；查询按项目选择。"
+    )
+    query_defaults: dict[str, dict[str, str | None]] = Field(
+        default_factory=dict,
+        description="按项目冻结的有效默认源：区域默认优先于项目默认；菜单与业务分开。",
+    )
+    project_labels: dict[str, dict[str, str | None]] = Field(
+        default_factory=dict, description="区域中的项目别名与业务角色，用于模型项目索引。",
+    )
     database_reference: str | None = None
     source: str = "manual"
     external_reference: str | None = None

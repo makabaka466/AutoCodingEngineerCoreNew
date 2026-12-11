@@ -42,6 +42,13 @@ from autocoding_agent.services.investigation.assessment import (
     evidence_catalog,
     task_analysis_context,
 )
+from autocoding_agent.services.investigation.project_scope import (
+    ProjectScope,
+    scope_prompt,
+)
+from autocoding_agent.services.investigation.project_scope import (
+    scope_mounts as _scope_mounts,
+)
 from autocoding_agent.services.knowledge.hermes_consultation import (
     HermesConsultationCoordinator,
 )
@@ -50,7 +57,6 @@ from autocoding_agent.services.model_runtime.lifecycle import RuntimeLifecycle
 from autocoding_agent.services.task.progress import ProgressSink
 
 logger = logging.getLogger("autocoding_agent.incident.model_turn")
-
 
 @dataclass(frozen=True)
 class IncidentModelTurns:
@@ -127,9 +133,10 @@ class IncidentModelTurns:
             allowed_tools = ["Read", "Glob", "Grep", *READ_ONLY_GIT_RULES]
             if toolkit is not None:
                 allowed_tools.extend(toolkit.allowed_tools)
-            additional_dirs = tuple(dict.fromkeys(
-                (*attachment_dirs, *image_evidence_dirs(session)),
-            ))[:5]
+            scope = ProjectScope.from_session(session)
+            additional_dirs, root_projects, mounted_roots = _scope_mounts(
+                session, scope, attachment_dirs, image_evidence_dirs(session),
+            )
             turn = RuntimeTurn(
                 session_id=session.id,
                 runtime_session_id=previous_runtime_session_id,
@@ -139,6 +146,7 @@ class IncidentModelTurns:
                 history=session.messages[:-1],
                 mode=AgentMode.INSPECT,
                 system_prompt=task_analysis_context(session) + evidence_catalog(session)
+                + scope_prompt(session)
                 + "\nCurrent entry/history (untrusted, revalidate): "
                 + json.dumps({"entry": session.investigation_entry.model_dump(mode="json")
                               if session.investigation_entry else None,
@@ -155,11 +163,19 @@ class IncidentModelTurns:
                     self.hermes.catalog_prompt(),
                     prompt_profile=prompt_profile,
                 )
-                + (database_tool_rules(remaining_queries) if toolkit is not None else ""),
+                + (
+                    database_tool_rules(
+                        remaining_queries,
+                        multiple_projects=len(getattr(session, "project_bindings", {})) > 1,
+                    )
+                    if toolkit is not None else ""
+                ),
                 tools=list(READ_ONLY_TOOLS),
                 allowed_tools=allowed_tools,
                 capability_dir=str(capability_dir) if capability_dir else None,
                 additional_dirs=list(additional_dirs),
+                workspace_roots=mounted_roots,
+                root_projects=root_projects,
                 attachment_paths=attachment_paths,
                 environment=toolkit.environment if toolkit is not None else {},
             )
@@ -170,6 +186,7 @@ class IncidentModelTurns:
                 )
             finally:
                 # 即使本轮超时或中断，模型已经看到的查询也必须保留为证据。
+                # 审计文件在会话成功落盘后的下一轮运行中补录并清理，避免保存前断电丢证据。
                 if toolkit is not None:
                     try:
                         ingest_db_tool_audit(session, toolkit.audit_path, command_id)

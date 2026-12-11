@@ -23,6 +23,18 @@ def matches_query_audit(sample: QueryEvidenceSnapshot, row: dict, source_id: str
                 and sample.truncated == row.get("truncated", False))
 
 
+def _binding_for_project(session: IncidentSession, project_id: str | None):
+    """按查询行自己的项目校验来源；旧任务没有项目时回退主绑定。"""
+    if project_id:
+        bindings = getattr(session, "project_bindings", {}) or {}
+        if project_id in bindings:
+            return bindings[project_id]
+        if project_id == session.project:
+            return session.database_binding
+        return None
+    return session.database_binding
+
+
 def bound_query_evidence(
     session: IncidentSession, *, completed_event: AgentEvent | None = None,
 ) -> Iterator[tuple[str, dict, QueryEvidenceSnapshot | None]]:
@@ -35,7 +47,10 @@ def bound_query_evidence(
     archived = {}
     legacy_keys = set()
     binding = session.database_binding
-    if binding and session.project and binding.project != session.project:
+    if (
+        not getattr(session, "project_bindings", None)
+        and binding and session.project and binding.project != session.project
+    ):
         return
     if completed_event is None:
         decision = session.last_decision
@@ -130,9 +145,11 @@ def bound_query_evidence(
         row = matches[0]
         if row.get("datasource_id") and row["datasource_id"] != source_id:
             continue
-        if binding:
-            bound = binding.sources.get(source_id)
-            if not bound or source_id not in binding.binding.source_ids:
+        row_project = row.get("project_id") or session.project
+        project_binding = _binding_for_project(session, row_project)
+        if project_binding:
+            bound = project_binding.sources.get(source_id)
+            if not bound or source_id not in project_binding.binding.source_ids:
                 continue
             reported_source = row.get("source") or {}
             if any(reported_source[k] != getattr(bound, k)
@@ -176,6 +193,9 @@ def incident_query_evidence(
                 "datasource_id", "name", "environment", "schema_name", "database_type"
             ) if key in source} or None,
             "datasource_id": source.get("datasource_id") or audit.get("datasource_id"),
+            "project_id": audit.get("project_id") or (
+                snapshot.project_id if snapshot is not None else None
+            ),
             "returned_rows": audit.get("returned_rows"), "truncated": audit.get("truncated", False),
             "sample": snapshot.model_dump(mode="json", include={
                 "columns", "rows", "redacted_columns", "sample_truncated",
@@ -208,6 +228,8 @@ def format_query_evidence(records: list[dict], *, expanded: bool) -> str:
         place = source.get("name") or record["datasource_id"] or "任务配置的数据源"
         if source.get("environment"):
             place += f"（{source['environment']}）"
+        if record.get("project_id"):
+            place = f"{record['project_id']} · {place}"
         count = record["returned_rows"]
         usage = {True: "结论引用", False: "仅执行", None: "历史报告收录"}[record.get("cited")]
         info = f"查询 {record['query_name']} · {place} · {usage}"

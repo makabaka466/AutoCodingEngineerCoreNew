@@ -39,6 +39,7 @@ def _query(record: dict[str, Any]) -> DataQuery | None:
         return DataQuery(
             name=str(record.get("name") or ""),
             purpose=str(record.get("purpose") or "只读工具查询。"),
+            project_id=record.get("project_id") or None,
             datasource_id=record.get("datasource_id") or None,
             sql=str(record.get("sql") or ""),
             parameters=record.get("parameters") or {},
@@ -71,13 +72,23 @@ def ingest_db_tool_audit(
     queries: list[DataQuery] = []
     results: list[QueryResult] = []
     failures: list[tuple[DataQuery, str]] = []
+    seen = {
+        (item.query_name, getattr(item, "project_id", None))
+        for item in session.query_observations
+    }
     for record in _records(audit_path):
         if record.get("kind") != "query":
             continue
         query = _query(record)
         if query is None:
             continue
+        key = (query.name, query.project_id)
+        if key in seen:
+            continue
+        seen.add(key)
         session.db_tool_query_calls += 1
+        if query.project_id and query.project_id not in session.touched_project_ids:
+            session.touched_project_ids.append(query.project_id)
         if record.get("status") == "succeeded":
             result = _result(record, query)
             if result is not None:

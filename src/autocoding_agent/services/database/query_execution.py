@@ -43,7 +43,8 @@ def successful_observations(
     """成功计划或失败前的成功前缀只登记审计元数据。"""
     for query, result in zip(queries, results, strict=True):
         yield QueryObservation(
-            query_name=query.name, purpose=query.purpose, source=result.source,
+            query_name=query.name, project_id=getattr(query, "project_id", None),
+            purpose=query.purpose, source=result.source,
             datasource_id=query.datasource_id, stage=stage, returned_rows=result.returned_rows,
             truncated=result.truncated, redacted_columns=result.redacted_columns,
             catalog_info=result.catalog_info, definition_info=result.definition_info,
@@ -56,7 +57,8 @@ def failed_observation(
     session, query: DataQuery, detail: str, stage: str | None = None,
 ) -> QueryObservation:
     return QueryObservation(
-        query_name=query.name, purpose=query.purpose, source=query_source(session, query),
+        query_name=query.name, project_id=getattr(query, "project_id", None),
+        purpose=query.purpose, source=query_source(session, query),
         datasource_id=query.datasource_id, stage=stage, status=QueryObservationStatus.FAILED,
         sql_fingerprint=query.fingerprint, parameter_names=sorted(query.parameters),
         error=detail,
@@ -66,7 +68,8 @@ def failed_observation(
 def query_audit(query: DataQuery, result: QueryResult | None = None) -> dict[str, object]:
     """事件可显示查询形状与结果规模，不保存 SQL 原文、参数值或业务行。"""
     audit = {
-        "name": query.name, "datasource_id": query.datasource_id, "purpose": query.purpose,
+        "name": query.name, "project_id": getattr(query, "project_id", None),
+        "datasource_id": query.datasource_id, "purpose": query.purpose,
         "sql_fingerprint": query.fingerprint, "parameter_names": sorted(query.parameters),
     }
     if result is not None:

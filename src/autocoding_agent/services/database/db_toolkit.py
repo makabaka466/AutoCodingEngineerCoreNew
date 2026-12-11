@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterator
+from uuid import uuid4
 
 import autocoding_agent
 from autocoding_agent.config import Settings
@@ -89,15 +90,62 @@ def database_toolkit(
 ) -> Iterator[DatabaseToolkit | None]:
     """没有绑定数据源或额度用完时不注入工具，仍保留只读 git 能力。"""
 
-    binding = session.database_binding
-    if binding is None or not binding.binding.source_ids or max_queries <= 0:
+    authorized = {
+        str(Path(root).expanduser().resolve())
+        for root in (getattr(session, "authorized_roots", []) or [])
+    }
+    project_roots = getattr(session, "project_roots", {}) or {}
+    bindings = {
+        project_id: snapshot
+        for project_id, snapshot in (getattr(session, "project_bindings", {}) or {}).items()
+        if snapshot.binding.source_ids and (
+            not project_roots.get(project_id)
+            or not authorized
+            or str(Path(project_roots[project_id]).expanduser().resolve()) in authorized
+        )
+    }
+    legacy = session.database_binding
+    legacy_project = (legacy.project if legacy is not None else None) or "primary"
+    if (legacy is not None and legacy.binding.source_ids
+            and legacy_project not in bindings
+            and (
+                not project_roots.get(legacy_project)
+                or not authorized
+                or str(Path(project_roots[legacy_project]).expanduser().resolve()) in authorized
+            )):
+        bindings.setdefault(legacy_project, legacy)
+    if not bindings or max_queries <= 0:
         yield None
         return
+    primary = (
+        session.project if session.project in bindings
+        else legacy.project if legacy is not None and legacy.project in bindings
+        else next(iter(bindings))
+    )
     with TemporaryDirectory(prefix="ace-db-") as directory:
         root = Path(directory)
         binding_path = root / "binding.json"
-        binding_path.write_text(binding.model_dump_json(), encoding="utf-8")
-        audit_path = root / "audit.jsonl"
+        binding_path.write_text(
+            json.dumps({
+                "primary_project": primary,
+                "projects": {
+                    project_id: snapshot.model_dump(mode="json")
+                    for project_id, snapshot in bindings.items()
+                },
+                "query_defaults": {
+                    project_id: defaults
+                    for project_id, defaults in (
+                        getattr(session, "query_defaults", {}) or {}
+                    ).items()
+                    if project_id in bindings
+                },
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # 审计写入持久目录；进程中断后恢复流程仍能补录已执行的查询。
+        audit_dir = settings.data_dir / "runtime" / "db-audit"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        audit_path = audit_dir / f"{session.id}-{uuid4().hex}.jsonl"
         audit_path.write_text("", encoding="utf-8")
         used_names_path = root / "used-names.json"
         used_names_path.write_text(

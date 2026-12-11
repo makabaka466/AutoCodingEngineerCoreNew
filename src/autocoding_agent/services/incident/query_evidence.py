@@ -110,6 +110,7 @@ def capture_query_sample(
     source_object, filter_columns = _query_source(query)
     snapshot = QueryEvidenceSnapshot(
         event_id=event_id, cycle_number=cycle_number, query_name=query.name,
+        project_id=getattr(query, "project_id", None),
         sql_fingerprint=sql_fingerprint(query.sql), source=result.source,
         source_object=source_object, filter_columns=filter_columns,
         datasource_id=result.source.datasource_id if result.source else query.datasource_id,

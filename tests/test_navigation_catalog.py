@@ -154,18 +154,21 @@ def test_current_source_is_rechecked_even_on_cache_hit(tmp_path, change):
     assert len(access.calls) == 1
 
 
-def test_cache_key_isolates_project_workspace_and_configuration(tmp_path):
+def test_cache_is_shared_across_projects_but_not_configuration(tmp_path):
     service, session, config, access = setup(tmp_path, [menu(1)])
     service.load(session, config, access)
+    # 同一数据源、连接指纹、SQL 与过滤条件：换项目或工作区仍只读取一次。
     session.project = "ace-two"
     session.database_binding.project = "ace-two"
     access.current.project = "ace-two"
-    assert not service.load(session, config, access).cache_hit
+    assert service.load(session, config, access).cache_hit
     session.workspace = str(tmp_path / "another-repo")
-    assert not service.load(session, config, access).cache_hit
+    assert service.load(session, config, access).cache_hit
+    assert len(access.calls) == 1
+    # 过滤条件变化必须重新查询。
     config.parameters["lang"] = 2
     assert not service.load(session, config, access).cache_hit
-    assert len(access.calls) == 4
+    assert len(access.calls) == 2
 
 
 def test_refresh_expiry_and_corrupt_cache_trigger_a_new_read(tmp_path):
