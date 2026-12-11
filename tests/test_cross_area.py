@@ -203,3 +203,34 @@ def test_query_rejects_project_without_frozen_binding(tmp_path):
     with pytest.raises(ValueError, match="未绑定"):
         access.execute(session, query, "business_data")
     assert calls == []
+
+
+def test_cross_area_path_prefix_does_not_match_sibling_project(tmp_path):
+    """me 与 me2 两个平级目录，用户只给出 me2 下路径时不得误扩 me。"""
+    me = tmp_path / "me"
+    me2 = tmp_path / "me2"
+    for root in (me, me2):
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "Order.cs").write_text("class Order {}", encoding="utf-8")
+
+    calls = []
+    runtime = ScriptedRuntime([
+        IncidentDecision(status=IncidentStatus.NEEDS_INPUT, message="请确认", question="标题？"),
+    ])
+    access = make_access(tmp_path, calls)
+    engine = IncidentEngine(
+        runtime, JsonIncidentStore(tmp_path / "tasks"), None,
+        database_access=access,
+        project_registry={"ace-me": str(me), "ace-me2": str(me2)},
+    )
+    engine.start(
+        me, f"请检查 {me2 / 'src' / 'Order.cs'} 的报错",
+        project="ace-me", area_id="ace-area-vehicle",
+        candidate_project_ids=["ace-me"], authorized_roots=[str(me)],
+        project_roots={"ace-me": str(me)},
+        allowed_project_ids=["ace-me", "ace-me2"],
+    )
+
+    session = engine.list_sessions()[0]
+    assert session.expanded_project_ids == ["ace-me2"]
+    assert str(me2.resolve()) in session.authorized_roots

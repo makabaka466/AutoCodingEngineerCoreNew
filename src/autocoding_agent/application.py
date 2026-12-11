@@ -48,7 +48,11 @@ from autocoding_agent.services.investigation.path_resolution import validate_use
 from autocoding_agent.services.investigation.project_scope import restrict_to_projects
 from autocoding_agent.services.task.progress import ProgressSink
 from autocoding_agent.skills import SkillRegistry
-from autocoding_agent.workspace_config import WorkspaceConfigStore, WorkspaceProject
+from autocoding_agent.workspace_config import (
+    WorkspaceConfigStore,
+    WorkspaceProject,
+    resolve_area_start,
+)
 from autocoding_agent.workspace_knowledge import PROJECT_KNOWLEDGE_ROOT
 
 
@@ -296,6 +300,14 @@ class AgentApplication:
         approved_write_project_ids: list[str] | None = None,
     ) -> AgentOutcome:
         session_id = session_id or str(uuid4())
+        if area_id:
+            root, roots, preferred, candidates, root_map = resolve_area_start(
+                workspace, area_id, preferred_project_ids, candidate_project_ids,
+                authorized_roots, project_roots, self._data_dir,
+            )
+            workspace, authorized_roots = root, roots
+            preferred_project_ids, candidate_project_ids = preferred, candidates
+            project_roots = root_map
         git = self.git(workspace)
         if git is not None:
             validate_user_source_paths(authorized_roots or workspace, message)

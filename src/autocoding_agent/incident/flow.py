@@ -132,7 +132,10 @@ from autocoding_agent.services.investigation.entry_verification import (
     entry_repair_prompt,
     entry_verification_gaps,
 )
-from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
+from autocoding_agent.services.investigation.path_resolution import (
+    absolute_paths_in_text,
+    validate_user_source_paths,
+)
 from autocoding_agent.services.investigation.project_paths import session_roots
 from autocoding_agent.services.knowledge.business_flow import business_flow_context
 from autocoding_agent.services.knowledge.hermes_consultation import (
@@ -252,18 +255,26 @@ class IncidentEngine:
         if session.project:
             known.add(session.project)
         lowered = text.casefold()
+        mentioned_paths: set[str] = set()
+        for path in absolute_paths_in_text(text):
+            try:
+                mentioned_paths.add(os.path.normcase(str(path.resolve())))
+            except (OSError, RuntimeError):
+                continue
         additions: list[tuple[str, str]] = []
         for project_id, root in self.project_registry.items():
             if project_id in known or project_id not in allowed:
                 continue
             root_path = Path(root)
-            mentioned = (
-                str(root_path).casefold() in lowered
-                or (len(project_id) >= 4 and project_id.casefold() in lowered)
-            )
-            if not mentioned:
-                continue
             root_value = str(root_path.resolve())
+            root_norm = os.path.normcase(root_value)
+            path_mentioned = any(
+                norm == root_norm or norm.startswith(root_norm + os.sep)
+                for norm in mentioned_paths
+            )
+            name_mentioned = len(project_id) >= 4 and project_id.casefold() in lowered
+            if not (path_mentioned or name_mentioned):
+                continue
             if root_value not in session.authorized_roots:
                 session.authorized_roots.append(root_value)
             session.project_roots[project_id] = root_value

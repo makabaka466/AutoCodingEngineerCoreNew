@@ -23,12 +23,9 @@ _SOURCE_DIRECTORY = re.compile(
 )
 
 
-def validate_user_source_paths(
-    workspace: str | Path | Sequence[str | Path], text: str,
-) -> None:
-    """在调查前校验明确的源码路径；项目根始终由当前任务的授权根决定。"""
-    roots = _normalize_roots(workspace)
-    primary = roots[0] if roots else Path(".").resolve()
+def absolute_paths_in_text(text: str) -> list[Path]:
+    """提取消息中用户明确给出的本地绝对路径；供路径级项目归属与校验共用。"""
+    found: list[Path] = []
     for line in text.splitlines():
         line = line.strip()
         # 堆栈保存的编译机目录、网页链接都不是用户指定的本地调查入口。
@@ -40,20 +37,34 @@ def validate_user_source_paths(
         literal = (folder[1] if folder else line).strip().strip("""'"`“”‘’""")
         if folder or (PureWindowsPath(literal).is_absolute() and not PureWindowsPath(literal).suffix
                       and not any(ch in literal for ch in "，。；：\t")):
-            paths = [literal]
+            values = [literal]
         else:
-            paths = [match["path"] for match in _SOURCE_FILE.finditer(line)]
-        for value in paths:
+            values = [match["path"] for match in _SOURCE_FILE.finditer(line)]
+        for value in values:
+            if not value:
+                continue
             path = Path(value)
             if not (path.is_absolute() or PureWindowsPath(value).is_absolute()):
                 continue
-            # 不读取外部文件；项目内路径也须留在授权根内（包括 .. 和目录链接）。
             target = Path(os.path.normpath(path))
-            if not _under_any_root(target, roots):
-                raise ValueError(
-                    "源码路径与当前任务不一致，请在项目配置中修改工作目录后新建任务，"
-                    f"或更正这条消息中的路径。\n当前工作目录：{primary}\n提供的路径：{path}"
-                )
+            if target not in found:
+                found.append(target)
+    return found
+
+
+def validate_user_source_paths(
+    workspace: str | Path | Sequence[str | Path], text: str,
+) -> None:
+    """在调查前校验明确的源码路径；项目根始终由当前任务的授权根决定。"""
+    roots = _normalize_roots(workspace)
+    primary = roots[0] if roots else Path(".").resolve()
+    for path in absolute_paths_in_text(text):
+        # 不读取外部文件；项目内路径也须留在授权根内（包括 .. 和目录链接）。
+        if not _under_any_root(path, roots):
+            raise ValueError(
+                "源码路径与当前任务不一致，请在项目配置中修改工作目录后新建任务，"
+                f"或更正这条消息中的路径。\n当前工作目录：{primary}\n提供的路径：{path}"
+            )
 
 
 class PathMappingRule(BaseModel):

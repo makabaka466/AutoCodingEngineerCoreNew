@@ -168,3 +168,21 @@ def test_available_area_projects_require_existing_directories(tmp_path):
     available = store.available_area_projects(area.id)
 
     assert [project.id for project in available] == [first.id]
+
+
+def test_resolve_area_start_parses_area_without_explicit_roots(tmp_path):
+    from autocoding_agent.workspace_config import resolve_area_start
+
+    store, first, second = make_store(tmp_path)
+    area = store.save_area("车载", [first.id, second.id])
+
+    root, roots, preferred, candidates, root_map = resolve_area_start(
+        first.path, area.id, [first.id], None, None, None, tmp_path / "data",
+    )
+
+    assert root == str(Path(first.path).resolve())
+    assert set(roots) == {str(Path(first.path).resolve()), str(Path(second.path).resolve())}
+    assert preferred == [first.id]
+    assert root_map[first.id] == str(Path(first.path).resolve())
+    assert root_map[second.id] == str(Path(second.path).resolve())
+    assert candidates[0] == first.id

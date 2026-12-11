@@ -38,25 +38,12 @@ from autocoding_agent.services.database.task_access import TaskDatabaseAccess
 from autocoding_agent.services.investigation.path_resolution import validate_user_source_paths
 from autocoding_agent.services.investigation.project_scope import restrict_to_projects
 from autocoding_agent.services.task.progress import ProgressSink
-from autocoding_agent.workspace_config import WorkspaceConfigStore, WorkspaceProject
+from autocoding_agent.workspace_config import (
+    WorkspaceConfigStore,
+    WorkspaceProject,
+    resolve_area_start,
+)
 from autocoding_agent.workspace_knowledge import PROJECT_KNOWLEDGE_ROOT
-
-
-def _ordered_candidates(
-    root: str,
-    root_map: dict[str, str],
-    preferred: list[str] | None,
-    candidates: list[str],
-) -> list[str]:
-    """主项目目录对应项目在首位，其次用户勾选的优先项目，再按区域顺序。"""
-    primary = next(
-        (project_id for project_id, path in root_map.items() if path == root), None,
-    )
-    ordered: list[str] = []
-    for project_id in (primary, *(preferred or []), *candidates):
-        if project_id and project_id in root_map and project_id not in ordered:
-            ordered.append(project_id)
-    return ordered
 
 
 class IncidentApplication:
@@ -98,60 +85,6 @@ class IncidentApplication:
         ):
             return GitVersionService(target).sync()
 
-    def _resolve_area_start(
-        self,
-        workspace: str | Path,
-        area_id: str | None,
-        preferred_project_ids: list[str] | None,
-        candidate_project_ids: list[str] | None,
-        authorized_roots: list[str] | None,
-        project_roots: dict[str, str] | None,
-    ) -> tuple[str, list[str], list[str] | None, list[str], dict[str, str]]:
-        """选定主工作目录、只读根、候选项目及项目根映射；主项目只由用户选择决定。"""
-        root = str(Path(workspace).resolve())
-        if not area_id:
-            return root, [root], preferred_project_ids, [], {}
-        if authorized_roots:
-            roots = [str(Path(item).expanduser().resolve()) for item in authorized_roots]
-            if root not in roots:
-                raise ValueError("工作目录不属于已授权的区域项目。")
-            supplied = list(dict.fromkeys(candidate_project_ids or []))
-            root_map = {
-                str(project_id): str(Path(item).expanduser().resolve())
-                for project_id, item in (project_roots or {}).items()
-                if project_id and item and str(Path(item).expanduser().resolve()) in roots
-            }
-            if not root_map and self._data_dir is not None:
-                # 按路径反查项目，避免用候选顺序猜测目录归属。
-                configured = WorkspaceConfigStore(self._data_dir).list_projects()
-                root_map = {
-                    project.id: str(Path(project.path).expanduser().resolve())
-                    for project in configured
-                    if str(Path(project.path).expanduser().resolve()) in roots
-                }
-            candidates = [
-                project_id for project_id in supplied
-                if project_id in root_map and root_map[project_id] in roots
-            ]
-            ordered = _ordered_candidates(root, root_map, preferred_project_ids, candidates)
-            return root, roots, preferred_project_ids, ordered, root_map
-        if self._data_dir is None:
-            raise ValueError("无法解析区域：缺少服务数据目录。")
-        projects, preferred = WorkspaceConfigStore(self._data_dir).resolve_area_selection(
-            area_id, preferred_project_ids,
-        )
-        roots = [str(Path(project.path).expanduser().resolve()) for project in projects]
-        if root not in roots:
-            raise ValueError("工作目录不属于所选区域。")
-        root_map = {
-            project.id: root_value
-            for project, root_value in zip(projects, roots, strict=True)
-        }
-        candidates = _ordered_candidates(
-            root, root_map, preferred, [project.id for project in projects],
-        )
-        return root, roots, preferred, candidates, root_map
-
     def start(
         self,
         workspace: str | Path,
@@ -172,9 +105,9 @@ class IncidentApplication:
         allowed_project_ids: list[str] | None = None,
     ) -> IncidentOutcome:
         session_id = session_id or str(uuid4())
-        root, roots, preferred, candidates, root_map = self._resolve_area_start(
+        root, roots, preferred, candidates, root_map = resolve_area_start(
             workspace, area_id, preferred_project_ids, candidate_project_ids,
-            authorized_roots, project_roots,
+            authorized_roots, project_roots, self._data_dir,
         )
         if area_id:
             primary_project = next(

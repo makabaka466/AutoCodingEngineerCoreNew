@@ -2696,11 +2696,10 @@ class DesktopClient:
                         (item for item in candidates
                          if item.id == self._flow_projects[self.flow]), None,
                     ) or self._primary_area_project()
-                    if self.flow == FlowKind.INCIDENT:
-                        preferred_project_ids = [
-                            project_id for project_id in self._flow_preferred[self.flow]
-                            if project_id in candidate_ids
-                        ]
+                    preferred_project_ids = [
+                        project_id for project_id in self._flow_preferred[self.flow]
+                        if project_id in candidate_ids
+                    ]
                 else:
                     project_config = next(
                         (p for p in self.workspace_service.list_projects()
@@ -2718,7 +2717,7 @@ class DesktopClient:
             project = project_config.id
             workspace = project_config.path
             validation_roots = (
-                [item.path for item in self._area_candidates(area_id)]
+                [item.path for item in self.workspace_service.list_projects()]
                 if area_id else workspace
             )
             self.workspace_var.set(workspace)
@@ -2746,14 +2745,15 @@ class DesktopClient:
             if self.flow == FlowKind.DEVELOPMENT:
 
                 def operation() -> AgentOutcome | IncidentOutcome:
-                    return self.application.start(
-                        path,
-                        message,
-                        project,
-                        **({"attachments": attachments} if attachments else {}),
-                        **({"area_id": area_id} if area_id else {}),
-                        progress_sink=self._queue_progress,
-                    )
+                    start_args: dict = {"progress_sink": self._queue_progress}
+                    if attachments:
+                        start_args["attachments"] = attachments
+                    if area_id:
+                        start_args.update(
+                            area_id=area_id,
+                            preferred_project_ids=preferred_project_ids,
+                        )
+                    return self.application.start(path, message, project, **start_args)
 
             else:
                 database_reference = self._active_incident_database_reference
