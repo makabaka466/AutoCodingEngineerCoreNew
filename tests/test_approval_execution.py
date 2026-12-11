@@ -150,6 +150,33 @@ def test_verification_inherits_files_without_observable_runtime_events(tmp_path:
     assert approval_changes(session, verify, snapshot)
 
 
+def test_verification_inherits_planned_projects_for_multi_project(tmp_path: Path) -> None:
+    first, second = tmp_path / "one", tmp_path / "two"
+    (first / "src").mkdir(parents=True)
+    (second / "src").mkdir(parents=True)
+    (first / "src" / "A.cs").write_text("a", encoding="utf-8")
+    (second / "src" / "B.cs").write_text("b", encoding="utf-8")
+    session = AgentSession(
+        workspace=str(first), goal="修改校验",
+        authorized_roots=[str(first), str(second)],
+        project_roots={"ace-one": str(first), "ace-two": str(second)},
+    )
+    proposal = ChangeProposal(
+        summary="修改", changes=[
+            ProposedChange(path="src/A.cs", project_id="ace-one", area="A",
+                           current="a", proposed="A"),
+            ProposedChange(path="src/B.cs", project_id="ace-two", area="B",
+                           current="b", proposed="B"),
+        ], expected_result="通过",
+    )
+    session.approved_execution = snapshot_approval(session, ApprovalRequest(
+        scope=ApprovalScope.MODIFY, reason="修改", proposal=proposal,
+    ))
+    verify = ApprovalRequest(scope=ApprovalScope.VERIFY, reason="验证", proposal=None)
+    snapshot = snapshot_approval(session, verify)
+    assert set(snapshot.planned_projects) == {"ace-one", "ace-two"}
+
+
 @pytest.mark.parametrize("path", [None, "../outside.py", "*.py", "."])
 def test_ambiguous_or_outside_paths_are_not_write_scope(tmp_path: Path, path: str | None) -> None:
     session = AgentSession(workspace=str(tmp_path), goal="修改校验")

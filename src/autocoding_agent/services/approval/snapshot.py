@@ -175,7 +175,11 @@ def snapshot_approval(session: AgentSession, approval: ApprovalRequest) -> Appro
         (entry.project_id for entry in scope.entries if entry.root == scope.primary_root),
         None,
     )
+    execution = getattr(session, "approved_execution", None)
     planned_projects = {project for project, _ in planned if project}
+    if not planned_projects and execution is not None and execution.planned_projects:
+        # 验证审批继承已批准实施的项目范围，避免逐项目验证要求在验证阶段丢失。
+        planned_projects = set(execution.planned_projects)
     reads: dict[tuple[str | None, str], str | None] = {}
     for event in cycle_events(session):
         data = event.data
@@ -193,7 +197,6 @@ def snapshot_approval(session: AgentSession, approval: ApprovalRequest) -> Appro
                 reads[(event_project, path)] = data.get("content_sha256")
     # 验证审批继承已批准实施的文件范围，即使旧 Runtime 不提供逐工具事件也能核对。
     # 这里只保存当前基线，绝不扩充验证阶段的写权限。
-    execution = getattr(session, "approved_execution", None)
     inherited = (
         [(item.project_id, item.path) for item in execution.files]
         if approval.scope.value == "verify" and execution is not None else []

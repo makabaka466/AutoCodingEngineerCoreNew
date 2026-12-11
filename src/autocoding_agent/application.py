@@ -127,6 +127,9 @@ class AgentApplication:
                 })
                 continue
             with self._engine.scheduler.acquire("git", str(uuid4()), root, write=True):
+                # TODO(9.8.19): preview 在已推送且工作区干净时会抛 GitVersionError，导致
+                # 其余项目无法重试。应改为每项目返回状态（已推送/待推送/失败），由发布
+                # 协调层跳过已推送项目、单独重试失败项目，并持久化项目级发布结果。
                 preview = service.preview()
             previews.append({
                 "project_id": project_id, "root": root,
