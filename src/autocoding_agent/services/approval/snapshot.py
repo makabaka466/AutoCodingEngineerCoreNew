@@ -76,22 +76,16 @@ def _change_location(
     if declared and scope.entry_for_project(declared) is None:
         return None, "", f"声明的项目 {declared} 不在当前任务范围内。"
     if not declared and not Path(raw).is_absolute():
-        # 先按主根解析并按最长根归属，嵌套项目不会被主项目吞并。
-        primary_entry = scope.entry_for_root(scope.primary_root)
-        target = (Path(primary_entry.root) / raw).resolve() if primary_entry else None
-        if target is not None and target.is_file():
-            try:
-                owner, relative = scope.entry_for_path(target)
-            except ValueError:
-                return None, "", "路径不在任何授权项目内。"
-            return owner.project_id, _norm_relative(relative), str(target)
-        # 主根下不存在时，按实际存在的同名文件归属；仅存在于其他项目就属于其他项目。
+        # 先做全范围歧义检查：已存在的同名文件分布在多个项目时，宿主不替模型选。
         try:
             located = scope.locate(raw)
         except AmbiguousProjectPath:
             return None, "", "同名文件存在于多个项目，请写明所属项目。"
         if located is not None:
-            return located.entry.project_id, _norm_relative(located.relative), str(located.path)
+            # 按最长根归属，嵌套项目不会被外层项目吞并。
+            owner, relative = scope.entry_for_path(located.path)
+            return owner.project_id, _norm_relative(relative), str(located.path)
+        # 所有项目都不存在该文件时，落到下方按主根归属（计划新增文件的默认行为）。
     if Path(raw).is_absolute():
         target = Path(raw).expanduser().resolve()
     else:

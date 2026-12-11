@@ -97,6 +97,33 @@ def test_area_snapshot_plans_secondary_project_writes(tmp_path):
     ] == [("ace-two", "src/order.cs")]
 
 
+def test_ambiguous_same_named_file_across_projects_is_rejected(tmp_path):
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    for root in (first, second):
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "Order.cs").write_text("class Order {}", encoding="utf-8")
+    session = AgentSession(
+        workspace=str(first), goal="区域开发",
+        area_id="ace-area-vehicle",
+        authorized_roots=[str(first), str(second)],
+        project_roots={"ace-one": str(first), "ace-two": str(second)},
+    )
+    proposal = ChangeProposal(
+        summary="修改 Order.cs。",
+        changes=[ProposedChange(
+            path="src/Order.cs", project_id=None, area="MES 包装页",
+            current="旧", proposed="新",
+        )],
+        expected_result="ok", impact=["仅 MES"], validation=["回归"],
+    )
+    snapshot = snapshot_approval(session, ApprovalRequest(
+        scope=ApprovalScope.MODIFY, reason="需要修改", proposal=proposal,
+    ))
+    assert snapshot.planned_changes == ()
+    assert any("多个项目" in issue for issue in snapshot.issues)
+
+
 def test_area_development_start_mounts_candidate_roots(tmp_path):
     first = tmp_path / "one"
     second = tmp_path / "two"
