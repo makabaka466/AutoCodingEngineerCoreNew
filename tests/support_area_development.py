@@ -3,12 +3,10 @@
 import json
 import os
 import subprocess
-import sys
 from contextlib import contextmanager
 from pathlib import Path
 
 from autocoding_agent.adapters.claude_code import _stream_activities
-from autocoding_agent.core.command_policy import BashCommandGuard
 from autocoding_agent.core.models import AgentDecision, AgentMode, RuntimeResult
 from autocoding_agent.model.approval.proposal import ApprovalRequest, ChangeProposal, ProposedChange
 from autocoding_agent.model.database.query import DataQuery
@@ -20,8 +18,6 @@ from autocoding_agent.model.investigation.entry import InvestigationEntry
 def _tool(turn, run_id, sink, name, reference, inputs):
     """通过正式流解析器生成事件，包含真实工具结果、返回码及宿主推导的项目。"""
     assert name in turn.tools
-    if name == "Bash":
-        assert BashCommandGuard(turn.allowed_tools).inspect(name, inputs) is None
     context = {}
     args = dict(run_id=run_id, workspace=turn.workspace, workspace_roots=turn.workspace_roots,
                 root_projects=turn.root_projects, tool_context=context)
@@ -44,7 +40,6 @@ class AreaDevelopmentRuntime:
     def __init__(self, backend: Path):
         self.backend = backend
         self.turns = []
-        self.verification_exit_code = None
 
     def run_observed(self, turn, run_id, event_sink):
         self.turns.append(turn)
@@ -68,19 +63,16 @@ class AreaDevelopmentRuntime:
                                          proposed_actions=[command]),
             )
         elif turn.mode == AgentMode.VERIFY:
-            with _tool(turn, run_id, event_sink, "Bash", "check-row-filter",
-                       {"command": command}) as result:
-                process = subprocess.run(
-                    [sys.executable, *pytest_args], cwd=turn.workspace,
-                    capture_output=True, text=True, timeout=30, check=False,
-                )
-                result["exit_code"] = self.verification_exit_code = process.returncode
-            assert process.returncode == 0, process.stdout + process.stderr
+            # 只回放模型对宿主真实结果的引用。测试不得代填退出码或再次运行 pytest。
+            assert "Bash" not in turn.tools
+            [check] = json.loads(turn.user_message.rsplit("\n", 1)[1])
+            assert check["command"] == command and check["project_id"] == "ace-two"
+            assert check["exit_code"] == 0 and "1 passed" in check["output"], check
             decision = AgentDecision(
                 status="completed", message="B 项目的行更新验证通过。",
                 assessment=WorkflowAssessment(
                     phase="verifying_change", result="verified", reason="实际执行 B 的验证脚本。",
-                    evidence=[WorkflowEvidence(kind="validation", reference="check-row-filter",
+                    evidence=[WorkflowEvidence(kind="validation", reference=check["reference"],
                                                project_id="ace-two")],
                 ),
             )

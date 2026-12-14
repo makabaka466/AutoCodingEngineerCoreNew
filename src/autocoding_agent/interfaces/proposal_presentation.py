@@ -1,7 +1,7 @@
 """各交互端共用的方案排版；只组织显示，不改写模型的修改内容。"""
 
 from autocoding_agent.core.approval_execution_models import ApprovalSnapshot
-from autocoding_agent.core.models import ApprovalRequest
+from autocoding_agent.core.models import ApprovalRequest, ApprovalScope
 
 
 def format_approval_details(
@@ -28,6 +28,13 @@ def format_approval_details(
                 f"- {issue}" for issue in snapshot.issues
             )])
     proposal = approval.proposal
+    if approval.scope == ApprovalScope.VERIFY:
+        sections.extend([approval.reason, "## 获批后由 ACE 执行的验证命令"])
+        commands = dict.fromkeys(item.strip() for item in approval.proposed_actions)
+        sections.extend(f"```text\n{command}\n```" for command in commands)
+        if not commands:
+            sections.append("没有提供验证命令，本次不会运行测试。")
+        return "\n\n".join(sections)
     if proposal is None:
         sections.append(approval.reason)
         if approval.proposed_actions:

@@ -104,7 +104,8 @@ def image_evidence_payload(
     payload: list[dict[str, object]] = []
     for item in reversed(session.image_evidence[-limit:]):
         payload.append({
-            "path": _clip(item.path, 500),
+            **({"number": item.number, "attachment_id": item.attachment_id, "focus": item.focus}
+               if session.vision_model else {"path": _clip(item.path, 500)}),
             "name": _clip(item.name, 200),
             "sha256": item.sha256,
             "cycle": item.cycle_number,

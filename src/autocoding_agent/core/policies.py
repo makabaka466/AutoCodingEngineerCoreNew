@@ -35,8 +35,6 @@ class ExecutionPolicy:
 
     _READ_ONLY = ("Read", "Glob", "Grep")
     _SAFE_VALIDATION = (
-        "Bash(git status:*)",
-        "Bash(git diff:*)",
         "Bash(python -m pytest:*)",
         "Bash(pytest:*)",
         "Bash(python -m ruff:*)",
@@ -92,6 +90,10 @@ class ExecutionPolicy:
                 )
         return tuple(dict.fromkeys(rules))
 
+    def validation_rules(self) -> tuple[str, ...]:
+        """仅供宿主执行获批验证时使用，查看 Git 状态不能证明测试通过。"""
+        return (*self._SAFE_VALIDATION, *self._installed_python_validation())
+
     def profile(self, mode: AgentMode) -> PolicyProfile:
         if mode == AgentMode.INSPECT:
             return PolicyProfile(
@@ -102,11 +104,6 @@ class ExecutionPolicy:
             tools = (*self._READ_ONLY, "Edit", "Write")
             return PolicyProfile(tools, tools)
         if mode == AgentMode.VERIFY:
-            tools = (*self._READ_ONLY, "Bash")
-            allowed = (
-                *self._READ_ONLY,
-                *self._SAFE_VALIDATION,
-                *self._installed_python_validation(),
-            )
-            return PolicyProfile(tools, allowed)
+            # 获批命令由宿主运行一次，模型只读分析结果。
+            return PolicyProfile(self._READ_ONLY, self._READ_ONLY)
         raise ValueError(f"Unsupported agent mode: {mode}")

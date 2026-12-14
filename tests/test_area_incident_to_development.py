@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing
 from textwrap import dedent
 
+import pytest
 from support_area_development import AreaDevelopmentRuntime
 from support_area_incident import diagnose_case
 from test_cross_area import make_access
@@ -17,7 +18,8 @@ from autocoding_agent.model.task.state import TaskState
 from autocoding_agent.workspace_knowledge import MarkdownKnowledgeService
 
 
-def test_page_error_to_reviewed_cross_project_repair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expanded", [False, True], ids=["same-area", "cross-area"])
+def test_page_error_to_reviewed_cross_project_repair(tmp_path, monkeypatch, expanded):
     first, second = tmp_path / "mes", tmp_path / "backend"
     first.mkdir()
     second.mkdir()
@@ -80,7 +82,8 @@ def test_page_error_to_reviewed_cross_project_repair(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(access.service, "execute", execute)
-    incident = diagnose_case(tmp_path, first, second, access)
+    incident = diagnose_case(tmp_path, first, second, access, expanded=expanded)
+    assert incident.expanded_project_ids == (["ace-two"] if expanded else [])
     assert incident.can_remediate and incident.trace and incident.trace.root_cause
     evidence = incident.trace.evidence + incident.trace.root_evidence
     assert {(e.project_id, e.reference) for e in evidence if e.verified and e.event_id} >= {
@@ -124,9 +127,11 @@ def test_page_error_to_reviewed_cross_project_repair(tmp_path, monkeypatch):
     restarted = open_development(runtime)
     session = restarted.get_session(handoff.session_id)
     bound_after_reload = access.binding_for(session, "ace-two")
+    assert bound_at_handoff == bound_after_reload == incident.project_bindings["ace-two"]
     assert session.source_incident_key == f"{incident.id}:{incident.cycle_number}"
     assert session.source_solution_number == 1
     assert session.project_roots["ace-two"] == str(second.resolve())
+    assert session.expanded_project_ids == incident.expanded_project_ids
     assert all(path.read_bytes() == contents for path, contents in original.items())
 
     plan = restarted.send(session.id, "仅修复后续保存，保留历史数据。")
@@ -149,10 +154,19 @@ def test_page_error_to_reviewed_cross_project_repair(tmp_path, monkeypatch):
 
     implemented = restarted.approve(session.id, expected_version=plan.version)
     assert implemented.task_state == TaskState.WAITING_VERIFY_APPROVAL, implemented.message
+    report = restarted.get_session(session.id).implementation_report
+    assert list(report.project_changed_paths) == ["ace-two"]
+    assert not report.reported_only_paths and implemented.assessment.result.value != "partial"
     assert repair.read_bytes() != original[repair]
     assert screen.read_bytes() == original[screen] and check.read_bytes() == original[check]
     checked = restarted.approve(session.id, expected_version=implemented.version)
-    assert runtime.verification_exit_code == 0
+    [verification] = [
+        event for event in checked.events
+        if event.type.value == "tool_finished" and event.data.get("verification_approval")
+    ]
+    assert verification.data["project_id"] == "ace-two" and verification.data["exit_code"] == 0
+    [audit] = [event for event in checked.events if event.type.value == "test_executed"]
+    assert audit.data["host_verified"] and audit.data["project_id"] == "ace-two"
     assert checked.task_state == TaskState.COMPLETED, checked.message
     assert checked.assessment.result.value == "verified"
     assert any(e.kind == "validation" and e.project_id == "ace-two" and e.verified

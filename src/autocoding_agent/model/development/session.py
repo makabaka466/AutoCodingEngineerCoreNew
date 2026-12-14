@@ -19,6 +19,7 @@ from autocoding_agent.model.database.query import QueryObservation
 from autocoding_agent.model.development.decision import AgentDecision, AgentStatus
 from autocoding_agent.model.investigation.assessment import TaskAnalysis
 from autocoding_agent.model.investigation.entry import InvestigationEntry
+from autocoding_agent.model.investigation.image import ImageEvidence
 from autocoding_agent.model.knowledge.hermes import HermesSkillObservation
 from autocoding_agent.model.runtime.activity import RuntimeRunRecord
 from autocoding_agent.model.runtime.turn import AgentUsage
@@ -66,6 +67,11 @@ class AgentSession(BaseModel):
     version: int = Field(default=0, ge=0)
     revision: int = Field(default=0, ge=0)
     runtime_session_id: str | None = None
+    reasoning_model: str = Field(default="", description="创建任务时选用的主模型。")
+    vision_model: str = Field(default="", description="独立识图模型，空值复用原单模型流程。")
+    image_evidence: list[ImageEvidence] = Field(
+        default_factory=list, description="开发任务识别或由诊断交接的逐图证据。",
+    )
     status: AgentStatus | None = None
     pending_approval: ApprovalRequest | None = None
     pending_approval_snapshot: ApprovalSnapshot | None = Field(
@@ -88,6 +94,10 @@ class AgentSession(BaseModel):
     query_observations: list[QueryObservation] = Field(default_factory=list)
     hermes_skill_observations: list[HermesSkillObservation] = Field(default_factory=list)
     query_rounds: int = 0
+    query_repair_rounds: int = Field(
+        default=0, ge=0,
+        description="本条命令内只读查询失败后自动纠正的次数；历史会话为空视为 0。",
+    )
     replan_rounds: int = 0
     cycle_number: int = Field(default=1, ge=1)
     cycle_objective: str | None = None

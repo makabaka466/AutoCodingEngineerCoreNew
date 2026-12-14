@@ -33,6 +33,7 @@ from autocoding_agent.services.database.db_toolkit import database_toolkit
 from autocoding_agent.services.database.task_access import TaskDatabaseAccess
 from autocoding_agent.services.incident.db_tool_audit import ingest_db_tool_audit
 from autocoding_agent.services.incident.image_evidence import image_evidence_dirs
+from autocoding_agent.services.investigation.vision import VisionInvestigation, reasoning_history
 from autocoding_agent.services.incident.prompting import (
     continuation_prompt,
     database_tool_rules,
@@ -68,6 +69,7 @@ class IncidentModelTurns:
     runtime_lifecycle: RuntimeLifecycle
     stop_requested: Callable[[str], bool]
     compact_phase_prompts: bool
+    vision: VisionInvestigation | None = None
 
     def investigate(
         self,
@@ -135,7 +137,8 @@ class IncidentModelTurns:
                 allowed_tools.extend(toolkit.allowed_tools)
             scope = ProjectScope.from_session(session)
             additional_dirs, root_projects, mounted_roots = _scope_mounts(
-                session, scope, attachment_dirs, image_evidence_dirs(session),
+                session, scope, attachment_dirs,
+                () if session.vision_model else image_evidence_dirs(session),
             )
             turn = RuntimeTurn(
                 session_id=session.id,
@@ -143,7 +146,7 @@ class IncidentModelTurns:
                 new_session_id=run.id if previous_runtime_session_id is None else None,
                 workspace=session.workspace,
                 user_message=user_message,
-                history=session.messages[:-1],
+                history=reasoning_history(session),
                 mode=AgentMode.INSPECT,
                 system_prompt=task_analysis_context(session) + evidence_catalog(session)
                 + scope_prompt(session)
@@ -252,4 +255,8 @@ class IncidentModelTurns:
             mode=AgentMode.INSPECT.value, progress_sink=progress_sink,
             attachment_paths=attachment_paths or [],
         )
+        turn.model_override = session.reasoning_model or None
+        if self.vision:
+            turn.model_call_offset = self.vision.calls
+            turn.cost_offset_usd = self.vision.cost
         return invoke_model(self.runtime, turn, response_model, run_id=run.id, event_sink=sink)

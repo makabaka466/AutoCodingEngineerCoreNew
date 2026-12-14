@@ -114,7 +114,7 @@ class RuntimeLifecycle:
             mode=mode,
             owner_id=self.owner_id,
             owner_pid=os.getpid(),
-            runtime_session_id=session.runtime_session_id,
+            runtime_session_id=None if mode == "vision" else session.runtime_session_id,
         )
         session.runs.append(run)
         session.events.append(
@@ -129,6 +129,8 @@ class RuntimeLifecycle:
                     "state": run.state.value,
                     "mode": run.mode,
                     "workflow": self.workflow.value,
+                    "model": (getattr(session, "vision_model", "") if mode == "vision"
+                              else getattr(session, "reasoning_model", "")),
                 },
             )
         )
@@ -225,7 +227,7 @@ class RuntimeLifecycle:
                 )
 
         # 只读运行可取消；写入/验证运行等待调用结束，避免在副作用中途强杀。
-        if mode == "inspect" and self.stop_requested(session.id):
+        if mode in {"inspect", "vision"} and self.stop_requested(session.id):
             raise RuntimeInterruptedError("用户已请求停止，已保存当前执行记录。")
 
         progress = ProgressProjector.from_runtime(
@@ -299,6 +301,8 @@ class RuntimeLifecycle:
             and is_test_command(str(activity.data.get("command") or ""))
         ):
             return
+        code = activity.data.get("exit_code")
+        succeeded = code == 0 if type(code) is int else None
         session.events.append(
             AgentEvent(
                 type=EventType.TEST_EXECUTED,
@@ -311,8 +315,10 @@ class RuntimeLifecycle:
                     "run_id": run.id,
                     "tool_use_id": activity.tool_use_id,
                     "command": activity.data.get("command"),
-                    "succeeded": True,
-                    "host_verified": True,
+                    "project_id": activity.data.get("project_id"),
+                    "exit_code": code,
+                    "succeeded": succeeded,
+                    "host_verified": succeeded is True,
                 },
             )
         )

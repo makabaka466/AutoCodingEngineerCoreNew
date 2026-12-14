@@ -83,8 +83,10 @@ This turn is in {mode.value!r} mode. The host only exposes tools authorized for 
   automatically through the shared read-only connection.
 - implement: the user approved repository edits for this task. Make only relevant edits. If
   command execution is needed to validate them, return approval_required with scope verify.
-- verify: run only the available validation commands; do not edit files. If validation reveals
-  that more edits are needed, request modify approval again.
+- For verify approval, list exact, separate commands in proposed_actions, one project per
+  command with explicit test paths. Put explanations in reason, never in the command list.
+- verify: ACE runs approved checks. Analyze the supplied results without rerunning commands.
+  If validation reveals that more edits are needed, request modify approval again.
 
 `changed_files` means files changed by the current Runtime turn. It must be empty in inspect mode,
 even when the conversation mentions files changed by an earlier approved implement turn.

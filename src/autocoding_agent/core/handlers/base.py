@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from autocoding_agent.core.policies import ExecutionPolicy
+from autocoding_agent.model.approval.snapshot import ApprovalSnapshot
 from autocoding_agent.model.conversation.message import ChatMessage
 from autocoding_agent.model.runtime.activity import RuntimeActivity
 from autocoding_agent.model.runtime.result import RuntimeResult
@@ -31,6 +32,10 @@ class HandlerContext:
     runtime_event_sink: Callable[[RuntimeActivity], None] | None = None
     attachment_paths: tuple[str, ...] = ()
     new_session_id: str | None = None
+    approved_execution: ApprovalSnapshot | None = None
+    model_override: str | None = None
+    model_call_offset: int = 0
+    cost_offset_usd: float = 0
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,9 @@ class StateHandler:
         profile = self.policy.profile(self.mode)
         turn = RuntimeTurn(
             session_id=context.session_id,
+            model_override=context.model_override,
+            model_call_offset=context.model_call_offset,
+            cost_offset_usd=context.cost_offset_usd,
             runtime_session_id=context.runtime_session_id,
             new_session_id=context.new_session_id,
             workspace=context.workspace,

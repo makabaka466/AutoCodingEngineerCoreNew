@@ -38,6 +38,7 @@ class AreaIncidentRuntime(ScriptedStructuredRuntime):
 
 def diagnose_case(
     tmp_path: Path, first: Path, second: Path, access: TaskDatabaseAccess,
+    *, expanded: bool = False,
 ) -> IncidentSession:
     screen = WorkflowEvidence(kind="code", project_id="ace-one", reference="Screen.cs")
     writer = WorkflowEvidence(kind="code", project_id="ace-two", reference="Repair.sql")
@@ -82,11 +83,17 @@ def diagnose_case(
     runtime = AreaIncidentRuntime([inspect, conclusion, conclusion.model_copy(deep=True)])
     store = SQLiteIncidentStore(tmp_path / "state")
     roots = {"ace-one": str(first), "ace-two": str(second)}
-    app = IncidentApplication(IncidentEngine(runtime, store, None, database_access=access))
+    initial = {"ace-one": str(first)} if expanded else roots
+    app = IncidentApplication(IncidentEngine(
+        runtime, store, None, database_access=access, project_registry=roots,
+    ))
+    problem = "请调查 Screen.cs 对 SN-001 报缺少有效测试记录的原因。"
+    if expanded:
+        problem += "请同时核对 ace-two 的返修保存。"
     result = app.start(
-        first, "请调查 Screen.cs 对 SN-001 报缺少有效测试记录的原因。",
-        project="ace-one", area_id="mes", candidate_project_ids=list(roots),
-        authorized_roots=list(roots.values()), project_roots=roots,
+        first, problem, project="ace-one", area_id="mes", candidate_project_ids=list(initial),
+        authorized_roots=list(initial.values()), project_roots=initial,
+        allowed_project_ids=list(roots),
     )
     session = app.get_session(result.session_id)
     assert session.can_remediate, f"跨项目诊断没有形成可交接方案：{result.message}"

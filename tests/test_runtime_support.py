@@ -58,6 +58,8 @@ def test_runtime_lifecycle_records_activity_test_and_terminal_event(tmp_path: Pa
     assert saves == [session.id]
     assert run.status == RunStatus.COMPLETED
     assert run.activity_ids == [activity.id]
+    assert session.events[2].data["host_verified"] is False
+    assert session.events[2].data["succeeded"] is None
     assert [event.type for event in session.events] == [
         EventType.RUNTIME_STARTED,
         EventType.TOOL_FINISHED,

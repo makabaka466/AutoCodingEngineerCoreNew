@@ -54,6 +54,8 @@ from autocoding_agent.knowledge_rag.models import (
 )
 from autocoding_agent.ports.runtime import RuntimePolicyBlockedError
 
+pytestmark = pytest.mark.usefixtures("development_knowledge")
+
 
 class ScriptedRuntime:
     """Return predetermined decisions while retaining every host/runtime contract."""
@@ -193,6 +195,80 @@ def test_development_query_budget_returns_partial_analysis(tmp_path: Path) -> No
     assert len(runtime.turns) == 3
     assert "budget" in runtime.turns[-1].user_message
     assert len(outcome.query_observations) == 1
+
+
+def test_development_repairs_a_failed_read_only_query_without_pausing(tmp_path: Path) -> None:
+    """单条 SQL 语法错误应回灌模型自动纠正，而不是让整条命令失败。"""
+
+    class FailingOnceDatabase(FakeDatabase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def execute(self, query: DataQuery) -> QueryResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError(
+                    "[42000] [Microsoft][ODBC Driver 17 for SQL Server][SQL Server]"
+                    "关键字 'DISTINCT' 附近有语法错误。 (156)"
+                )
+            return super().execute(query)
+
+    query = DataQuery(name="workshop_val", purpose="确认车间取值。", sql="SELECT id FROM orders")
+    request = AgentDecision(status=AgentStatus.QUERY_REQUIRED, message="查车间取值。", queries=[query])
+    runtime = ScriptedRuntime(
+        request.model_copy(deep=True), request.model_copy(deep=True),
+        AgentDecision(status=AgentStatus.COMPLETED, message="已按修正后的查询确认取值。"),
+    )
+    database = FailingOnceDatabase()
+    app = build_application(settings=_settings(tmp_path / "state"), runtime=runtime, database=database)
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    outcome = app.start(workspace, "调查车间取值。")
+
+    assert outcome.status == AgentStatus.COMPLETED
+    assert database.calls == 2
+    assert app.get_session(outcome.session_id).query_repair_rounds == 1
+    failed = [event for event in outcome.events if event.type == EventType.DATABASE_QUERY_FAILED]
+    assert len(failed) == 1
+    assert failed[0].data["failed_query"] == "workshop_val"
+    assert "DISTINCT" in failed[0].data["error"]
+    # 纠错提示必须把数据库错误回灌给模型，并禁止让用户手工执行 SQL。
+    repair_turn = runtime.turns[1].user_message
+    assert "DISTINCT" in repair_turn
+    assert "Do not ask the user to run SQL" in repair_turn
+
+
+def test_development_stops_querying_after_the_repair_budget_is_exhausted(
+    tmp_path: Path,
+) -> None:
+    """纠错额度用尽后应带着已有证据继续，而不是无限重试或整条命令失败。"""
+
+    class AlwaysFailingDatabase(FakeDatabase):
+        def execute(self, query: DataQuery) -> QueryResult:
+            raise RuntimeError("[42000] 关键字 'DISTINCT' 附近有语法错误。 (156)")
+
+    query = DataQuery(name="workshop_val", purpose="确认车间取值。", sql="SELECT id FROM orders")
+    request = AgentDecision(status=AgentStatus.QUERY_REQUIRED, message="查车间取值。", queries=[query])
+    runtime = ScriptedRuntime(
+        request.model_copy(deep=True), request.model_copy(deep=True),
+        AgentDecision(status=AgentStatus.COMPLETED, message="按已有代码证据给出结论，标注缺口。"),
+    )
+    app = build_application(
+        settings=_settings(tmp_path / "state"), runtime=runtime,
+        database=AlwaysFailingDatabase(),
+    )
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    outcome = app.start(workspace, "调查车间取值。")
+
+    assert outcome.status == AgentStatus.COMPLETED
+    assert len(runtime.turns) == 3
+    assert app.get_session(outcome.session_id).query_repair_rounds == 2
+    assert "correction budget is exhausted" in runtime.turns[2].user_message
+    assert "Do not request more queries" in runtime.turns[2].user_message
 
 
 def _capability(title: str = "Trace upload consistency") -> CapabilityDraft:
@@ -466,7 +542,7 @@ def test_development_flow_continues_when_knowledge_retrieval_fails(
     ("scope", "expected_mode", "required_tool"),
     [
         (ApprovalScope.MODIFY, AgentMode.IMPLEMENT, "Edit"),
-        (ApprovalScope.VERIFY, AgentMode.VERIFY, "Bash"),
+        (ApprovalScope.VERIFY, AgentMode.VERIFY, "Read"),
     ],
 )
 def test_approval_resumes_in_exact_authorized_mode(
@@ -494,11 +570,13 @@ def test_approval_resumes_in_exact_authorized_mode(
     assert completed.task_state == TaskState.COMPLETED
     assert [turn.mode for turn in runtime.turns] == [AgentMode.INSPECT, expected_mode]
     assert required_tool in runtime.turns[1].tools
+    if expected_mode == AgentMode.VERIFY:
+        assert "Bash" not in runtime.turns[1].tools
     assert runtime.turns[0].capability_dir is not None
     assert runtime.turns[1].capability_dir is None
-    assert runtime.turns[1].runtime_session_id is None
-    assert runtime.turns[1].new_session_id is not None
-    assert runtime.turns[1].new_session_id != runtime.turns[0].new_session_id
+    # 写/验证阶段复用 inspect 的运行时会话，避免重新 Read 已核对过的文件。
+    assert runtime.turns[1].runtime_session_id == "runtime-1"
+    assert runtime.turns[1].new_session_id is None
     assert "approved" in runtime.turns[1].user_message.lower()
     assert completed.approval is None
 
@@ -573,7 +651,7 @@ def test_modify_proposal_is_shown_before_implementation_and_survives_approval(
     assert "exact proposal" in runtime.turns[1].user_message
 
 
-def test_approval_resets_inspect_session_and_keeps_image_paths_for_implement(
+def test_approval_reuses_inspect_session_and_keeps_image_paths_for_implement(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "repo"
@@ -596,8 +674,8 @@ def test_approval_resets_inspect_session_and_keeps_image_paths_for_implement(
     completed = app.approve(pending.session_id)
 
     assert completed.status == AgentStatus.COMPLETED
-    assert runtime.turns[1].runtime_session_id is None
-    assert runtime.turns[1].new_session_id is not None
+    assert runtime.turns[1].runtime_session_id == "runtime-1"
+    assert runtime.turns[1].new_session_id is None
     assert str(image) in runtime.turns[1].user_message
     assert str(image_dir) in runtime.turns[1].additional_dirs
 

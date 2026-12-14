@@ -101,12 +101,14 @@ class BashCommandGuard:
         )
 
 
-def command_policy_repair_prompt(reason: str) -> str:
+def command_policy_repair_prompt(reason: str, blocked_command: str = "") -> str:
     """给模型一次纠正机会，不暴露宿主环境或安全实现细节。"""
 
+    detail = f" 被拦截的命令（已脱敏）：{blocked_command}。" if blocked_command else ""
     return (
         "ACE 拦截了一条不在只读白名单内的 Bash 命令，未采纳其结果。"
         "只允许 `ace-db ...` 查询工具和 `git status/diff/log/show/blame/ls-files/rev-parse`。"
         "不要使用管道、重定向、分号、`&&`、命令替换或其它 shell 命令。"
+        f"{detail}"
         f"原因：{reason[:300]}"
     )

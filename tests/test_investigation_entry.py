@@ -518,7 +518,9 @@ def test_changed_diagnosis_during_runtime_pauses_before_next_operation(tmp_path)
     assert any("原方案及审批已失效" in item.content for item in saved.messages)
 
 
-def test_remediation_handoff_carries_candidate_and_requires_fresh_inspection(tmp_path):
+def test_remediation_handoff_carries_candidate_and_requires_fresh_inspection(
+    tmp_path, development_knowledge,
+):
     from test_agent_flows import _app, _approval, _diagnosed_incident
 
     from autocoding_agent.core.models import ApprovalScope

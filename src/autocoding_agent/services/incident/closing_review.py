@@ -97,6 +97,7 @@ def review_closing_queries(runtime: StructuredRuntime, life: RuntimeLifecycle, s
            if e.type == EventType.RUNTIME_STARTED and e.actor == "host"):
         return None  # 此批次已尝试过；异常中断后的恢复也不重放模型调用。
     turn = RuntimeTurn(
+        model_override=session.reasoning_model or None,
         session_id=str(uuid4()), workspace=session.workspace, history=[], mode=AgentMode.INSPECT,
         tools=[], allowed_tools=[], system_prompt=(
             "用户已结束调查。只依据所附脱敏数据和已核实的直接原因，简短解释新增样本能回答什么。"

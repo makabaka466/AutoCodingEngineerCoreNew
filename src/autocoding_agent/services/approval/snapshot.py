@@ -64,15 +64,14 @@ def _label(project_id: str | None, path: str) -> str:
 
 
 def _change_location(
-    scope: ProjectScope, change: Any,
+    scope: ProjectScope, path: str | None, declared: str | None,
 ) -> tuple[str | None, str, str | None]:
     """返回 (所属项目, 项目内相对路径, 绝对路径)；无法安全归属时给出原因。"""
-    raw = str(change.path or "").strip()
+    raw = (path or "").strip()
     if not raw:
         return None, "", "缺少明确的工作区内文件路径。"
     if any(char in raw for char in "*?\0<>"):
         return None, "", "缺少明确的工作区内文件路径。"
-    declared = change.project_id
     if declared and scope.entry_for_project(declared) is None:
         return None, "", f"声明的项目 {declared} 不在当前任务范围内。"
     if not declared and not Path(raw).is_absolute():
@@ -162,7 +161,7 @@ def snapshot_approval(session: AgentSession, approval: ApprovalRequest) -> Appro
         if approval.proposal is None:
             issues.append("修改方案缺少完整的改动内容，请重新生成方案。")
         for change in approval.proposal.changes if approval.proposal else ():
-            owner, path, detail = _change_location(scope, change)
+            owner, path, detail = _change_location(scope, change.path, change.project_id)
             if not path:
                 issues.append(f"改动项「{change.area}」{detail or '无法安全归属。'}")
                 continue
@@ -348,9 +347,23 @@ def audit_implementation(
 
     reported_only = set()
     for reference in reported_paths:
-        path = normalized_path(session.workspace, reference)
-        if path is None or _label(None, path) not in changed:
-            reported_only.add(path or reference)
+        # 模型可返回项目内路径、绝对路径或报告里的“项目:路径”。沿用审批归属规则，
+        # 同名歧义不能用另一个项目的实际变化抵消。旧快照仍按主工作区核对。
+        if not snapshot.planned_changes:
+            owner, path = None, normalized_path(session.workspace, reference)
+        else:
+            prefix, separator, suffix = reference.partition(":")
+            declared = prefix if separator and scope.entry_for_project(prefix) else None
+            raw = (suffix if declared else reference).replace("\\", "/")
+            try:
+                owner, path, _ = _change_location(scope, raw, declared)
+            except (OSError, RuntimeError, ValueError):
+                reported_only.add(reference)
+                continue
+        if not path or (owner, path) not in planned:
+            reported_only.add(reference)
+        elif (owner, path) not in changed_keys:
+            reported_only.add(_label(owner, path))
     by_project: dict[str, list[str]] = {}
     for project_id, relative in changed_keys:
         by_project.setdefault(project_id or "primary", []).append(relative)

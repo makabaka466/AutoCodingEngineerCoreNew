@@ -17,7 +17,9 @@ from autocoding_agent.adapters.claude_code import (
     ClaudeCodeError,
     ClaudeCodeRuntime,
     _command_line_chars,
+    _failure_cause,
     _stream_activities,
+    _tool_result_chars,
     _TurnTiming,
     _validate_command_line_length,
 )
@@ -841,6 +843,36 @@ def test_failed_observed_turn_still_logs_timing_without_a_fake_first_response(
     assert metrics["tool_calls"] == 0
 
 
+def test_mixed_menu_catalog_decision_is_retryable_not_fatal(tmp_path: Path) -> None:
+    """契约违例必须可按一次纠正修好，而不是让整轮调查作废。"""
+    from autocoding_agent.adapters.claude_code import ClaudeCodeInvalidDecisionError
+
+    envelope = {
+        "type": "result",
+        "session_id": "invalid-decision-session",
+        "structured_output": {
+            "status": "query_required",
+            "message": "Need catalog and business rows.",
+            "queries": [
+                {"name": "catalog", "purpose": "List menu entries.", "query_kind": "menu_catalog"},
+                {"name": "rows", "purpose": "Read upload rows.", "sql": "SELECT 1"},
+            ],
+        },
+    }
+    script = f"print({json.dumps(json.dumps(envelope))}, flush=True)"
+
+    def popen_factory(command, **kwargs):
+        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+    runtime = ClaudeCodeRuntime(_settings(tmp_path), popen_factory=popen_factory)
+    with pytest.raises(ClaudeCodeInvalidDecisionError) as caught:
+        runtime.run_observed(_turn(tmp_path), "invalid-decision-run", lambda event: None)
+
+    assert caught.value.policy == "invalid_decision"
+    assert caught.value.retryable is True
+    assert "每轮目录请求必须单独执行" in caught.value.reason
+
+
 def test_observed_runtime_pauses_at_model_call_budget(tmp_path: Path) -> None:
     stream = [
         {"type": "assistant", "message": {"content": [{"type": "text", "text": f"step {i}"}]}}
@@ -897,3 +929,27 @@ def test_observed_runtime_pauses_at_tool_output_budget(tmp_path: Path) -> None:
     assert activities[-1].kind == RuntimeEventKind.POLICY_BLOCKED
     assert activities[-1].data["tool_output_chars"] == 11_000
     assert activities[-1].data["tool_output_limit"] == 10_000
+
+
+def test_tool_result_chars_exempts_read_in_write_mode() -> None:
+    envelope = {
+        "type": "user",
+        "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "read-1", "content": "x" * 100},
+            {"type": "tool_result", "tool_use_id": "grep-1", "content": "y" * 50},
+        ]},
+    }
+    tool_context = {"read-1": ("Read", {}), "grep-1": ("Grep", {})}
+
+    assert _tool_result_chars(envelope, tool_context, exempt_read=True) == 50
+    assert _tool_result_chars(envelope, tool_context, exempt_read=False) == 150
+
+
+def test_failure_cause_classifies_policy_block_and_missing_envelope() -> None:
+    from autocoding_agent.adapters.claude_code import ClaudeCodeCommandPolicyError
+    from autocoding_agent.core.command_policy import BashPolicyViolation
+
+    blocked = ClaudeCodeCommandPolicyError(BashPolicyViolation("git push", "reason"))
+    assert _failure_cause(blocked, None, False) == "policy_blocked:bounded_command"
+    assert _failure_cause(ClaudeCodeError("boom"), None, False) == "no_result_envelope"
+    assert _failure_cause(ClaudeCodeError("boom"), {"type": "result"}, False) == "process_error"

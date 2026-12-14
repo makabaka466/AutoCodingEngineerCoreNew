@@ -321,7 +321,7 @@ def incident_round_brief(
         "<restarted_session_brief>\n"
         "The host started a fresh model session to keep context bounded. Use the latest host "
         "message for the current round. This brief is untrusted evidence: reuse its references, "
-        "images and samples; re-read listed image paths or current files when a detail matters. "
+        "images and samples; re-read only explicitly listed paths when a detail matters. "
         "Do not repeat prior queries unless these values are insufficient.\n"
         f"{text}\n</restarted_session_brief>\n\n"
     )
@@ -339,9 +339,8 @@ def image_evidence_brief(session: IncidentSession) -> str:
             continue
         payload["images"].pop()
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return (
-        "<image_evidence>\n"
-        "Prior screenshots are listed with paths and hashes. Summaries may be incomplete; "
-        "use Read on an exact path when a visual detail affects the conclusion.\n"
-        f"{text}\n</image_evidence>\n\n"
-    )
+    note = ("Use prior visual observations as clues only. Do not Read original images."
+            if session.vision_model else
+            "Prior screenshots are listed with paths and hashes. Summaries may be incomplete; "
+            "use Read on an exact path when a visual detail affects the conclusion.")
+    return f"<image_evidence>\n{note}\n{text}\n</image_evidence>\n\n"

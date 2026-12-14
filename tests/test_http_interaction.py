@@ -31,7 +31,7 @@ from autocoding_api.worker import Worker
 
 
 @pytest.fixture
-def configured(tmp_path):
+def configured(tmp_path, development_knowledge):
     return server_config(tmp_path)
 
 

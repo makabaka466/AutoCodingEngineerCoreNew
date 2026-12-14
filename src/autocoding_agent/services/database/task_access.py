@@ -6,7 +6,13 @@ import json
 from pathlib import Path
 
 from autocoding_agent.database_prompt import compact_database_context
-from autocoding_agent.model.database.query import DataQuery, QueryResult, QuerySource
+from autocoding_agent.model.database.query import (
+    DataQuery,
+    QueryObservationStatus,
+    QueryResult,
+    QuerySource,
+)
+from autocoding_agent.model.incident.session import IncidentSession
 from autocoding_agent.services.database.datasource import DataSourceService
 from autocoding_agent.workspace_config import WorkspaceConfigStore
 from autocoding_agent.workspace_knowledge import PROJECT_KNOWLEDGE_ROOT
@@ -79,7 +85,10 @@ class TaskDatabaseAccess:
         }
         root = roots.get(project_id)
         if not root or not authorized:
-            return True
+            # 旧的单项目任务允许没有根映射，跨区项目必须仍有明确的授权目录。
+            if project_id != session.project and (roots or authorized):
+                return False
+            return project_id not in (getattr(session, "expanded_project_ids", None) or [])
         return str(Path(root).expanduser().resolve()) in authorized
 
     def _snapshot(self, session, project_id: str):
@@ -96,19 +105,19 @@ class TaskDatabaseAccess:
 
     def bind(self, session) -> None:
         if self.service is not None:
-            session.database_binding, defaults = self._snapshot(session, session.project or "")
-            candidates = list(dict.fromkeys(
-                [session.project] if session.project else [],
-            ))
-            candidates.extend(
-                project_id for project_id in getattr(session, "candidate_project_ids", []) or []
-                if project_id not in candidates
-            )
+            primary = session.project or ""
+            candidates = dict.fromkeys([
+                primary,
+                *(getattr(session, "candidate_project_ids", None) or []),
+                *(getattr(session, "expanded_project_ids", None) or []),
+            ])
             bindings = {}
             defaults_by_project: dict[str, dict[str, str | None]] = {}
             for project_id in candidates:
                 snapshot, project_defaults = self._snapshot(session, project_id)
-                if snapshot is not None and snapshot.binding.source_ids:
+                if project_id == primary:
+                    session.database_binding = snapshot
+                if project_id and snapshot is not None and snapshot.binding.source_ids:
                     bindings[project_id] = snapshot
                     if project_defaults is not None:
                         defaults_by_project[project_id] = project_defaults
@@ -118,6 +127,41 @@ class TaskDatabaseAccess:
                 session.query_defaults = defaults_by_project
         if session.database_binding is not None:
             session.database_reference = None
+
+    def validate_handoff(self, incident: IncidentSession, session) -> None:
+        """创建开发任务前核对诊断实际查过的来源，其他项目缺库不影响只读交接。"""
+        observations = incident.query_observations[incident.cycle_query_observation_start:]
+        used = {
+            (row.project_id or incident.project,
+             row.source.datasource_id if row.source else row.datasource_id)
+            for row in observations if row.status == QueryObservationStatus.SUCCEEDED
+        }
+        for project_id, source_id in used:
+            previous = self.binding_for(incident, project_id)
+            current = self.binding_for(session, project_id)
+            if source_id is None:
+                # 旧的单连接查询没有数据源 ID，只能核对原有连接引用和绑定。
+                matches = previous == current and (
+                    incident.database_reference == session.database_reference
+                )
+            else:
+                matches = (
+                    previous is not None and current is not None
+                    and previous.project == current.project == project_id
+                    and source_id in previous.binding.source_ids
+                    and source_id in current.binding.source_ids
+                    and source_id in previous.sources
+                    and bool(previous.fingerprints.get(source_id))
+                    and previous.sources.get(source_id) == current.sources.get(source_id)
+                    and previous.fingerprints.get(source_id) == current.fingerprints.get(source_id)
+                )
+            if not matches or self.defaults_for(incident, project_id) != self.defaults_for(
+                session, project_id,
+            ):
+                raise ValueError(
+                    f"诊断项目 {project_id or '主项目'} 的数据源 {source_id or '原连接'} "
+                    "或默认配置已变化或不可用，请重新核对项目和数据库环境后再交接。"
+                )
 
     def bind_project(self, session, project_id: str) -> None:
         """跨区扩展时按项目补绑数据源；没有绑定不阻断源码读取。"""
@@ -231,6 +275,11 @@ class TaskDatabaseAccess:
             key = "menu" if menu_stage else "business"
             default = self.defaults_for(session, project_id or session.project).get(key)
             query.datasource_id = default or binding.binding.default_for(stage)
+        if (binding is None and project_id and getattr(session, "source_incident_key", None)
+                and project_id in (session.candidate_project_ids + session.expanded_project_ids)):
+            raise ValueError(
+                f"交接任务缺少项目 {project_id} 的数据源快照，请核对库和环境后从新一轮诊断交接。"
+            )
         if query.procedure and binding is None:
             raise ValueError("读取过程定义需要项目绑定的 SQL Server 数据源")
         if query.query_kind == "menu_catalog":

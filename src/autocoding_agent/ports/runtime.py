@@ -29,12 +29,14 @@ class RuntimePolicyBlockedError(RuntimeError):
         operation: str,
         reason: str,
         retryable: bool = False,
+        operation_detail: str = "",
     ) -> None:
         super().__init__(message)
         self.policy = policy
         self.operation = operation
         self.reason = reason
         self.retryable = retryable
+        self.operation_detail = operation_detail
 
 
 class AgentRuntime(Protocol):

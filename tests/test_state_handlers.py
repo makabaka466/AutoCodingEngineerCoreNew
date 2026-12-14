@@ -72,10 +72,10 @@ def test_verify_handler_allows_current_python_test_runner_without_generic_bash(
     result = handler.execute(_context(tmp_path))
 
     executable = str(Path(sys.executable).resolve())
-    assert "Bash" in result.turn.tools
-    assert f"Bash({executable} -m pytest:*)" in result.turn.allowed_tools
-    assert f"Bash({executable} -m ruff:*)" in result.turn.allowed_tools
-    assert "Bash" not in result.turn.allowed_tools
+    assert "Bash" not in result.turn.tools
+    assert not any(rule.startswith("Bash") for rule in result.turn.allowed_tools)
+    assert f"Bash({executable} -m pytest:*)" in handler.policy.validation_rules()
+    assert f"Bash({executable} -m ruff:*)" in handler.policy.validation_rules()
 
 
 def test_registry_rejects_duplicate_or_missing_handler(tmp_path: Path) -> None:

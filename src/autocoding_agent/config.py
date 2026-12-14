@@ -7,7 +7,7 @@ import shutil
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from autocoding_agent.database_models import (
@@ -90,9 +90,12 @@ class Settings(BaseSettings):
 
     claude_command: str = Field(default_factory=_default_claude_command)
     claude_model: str = "deepseek-v4-pro"
+    vision_model: str = Field(
+        default="", description="独立图片识别模型。留空时沿用原有的单模型调用流程。",
+    )
     claude_timeout_seconds: int = Field(default=600, ge=10)
     agent_max_model_calls_per_run: int = Field(
-        default=60,
+        default=100,
         ge=10,
         le=500,
         description="单次运行允许的模型调用上限；达到后保存进展并暂停。",
@@ -151,6 +154,10 @@ class Settings(BaseSettings):
         le=60,
     )
     database_max_query_rounds: int = Field(default=2, ge=1, le=5)
+    development_max_query_repair_rounds: int = Field(
+        default=1, ge=0, le=3,
+        description="开发任务只读查询失败后，自动回灌错误并允许纠正的次数。",
+    )
     incident_max_page_query_rounds: int = Field(default=2, ge=1, le=5)
     incident_max_business_query_rounds: int = Field(default=2, ge=1, le=5)
     incident_max_query_repair_rounds: int = Field(default=1, ge=0, le=3)
@@ -165,6 +172,11 @@ class Settings(BaseSettings):
     max_concurrent_tasks: int = Field(
         default=3, ge=1, le=16, description="共享数据目录内的全局执行上限，超出后排队。",
     )
+
+    @field_validator("vision_model")
+    @classmethod
+    def normalize_vision_model(cls, value: str) -> str:
+        return value.strip()
 
     model_config = SettingsConfigDict(
         env_prefix="AUTO_CODING_",

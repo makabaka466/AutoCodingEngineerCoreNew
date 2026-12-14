@@ -12,6 +12,7 @@ from autocoding_agent.model.database.query import DataQuery
 from autocoding_agent.model.database.repair import DataRepairPlan
 from autocoding_agent.model.investigation.assessment import CallSummary, WorkflowAssessment
 from autocoding_agent.model.investigation.entry import InvestigationEntry
+from autocoding_agent.model.investigation.image import ImageReview
 from autocoding_agent.model.knowledge.hermes import HermesSkillRequest
 
 
@@ -54,6 +55,9 @@ class AgentDecision(BaseModel):
     )
     status: AgentStatus
     call_summary: CallSummary | None = None
+    image_review: ImageReview | None = Field(
+        default=None, description="仅限只读调查的 needs_input，按附件编号请求一次局部复核。",
+    )
     assessment: WorkflowAssessment | None = Field(
         default=None, description="阶段推进依据、证据出处与本轮结果等级；None 兼容历史会话。"
     )

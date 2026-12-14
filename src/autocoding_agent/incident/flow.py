@@ -18,7 +18,12 @@ from autocoding_agent.adapters.execution_scheduler import (
 from autocoding_agent.config import get_settings
 from autocoding_agent.core.artifacts.recorder import ArtifactRecorder
 from autocoding_agent.core.command_policy import command_policy_repair_prompt
+from autocoding_agent.core.decision_policy import (
+    decision_pause_message,
+    decision_repair_prompt,
+)
 from autocoding_agent.core.search_policy import (
+    MAX_REPAIR_ROUNDS_PER_RUN,
     MAX_SEARCH_REPAIR_ROUNDS,
     search_policy_pause_message,
     search_policy_repair_prompt,
@@ -197,6 +202,7 @@ class IncidentEngine:
         compact_phase_prompts: bool = True,
         *,
         database_access: TaskDatabaseAccess | None = None,
+        vision_model: str = "",
         scheduler: ExecutionScheduler | None = None,
         stop_control: StopControl | None = None,
         project_registry: dict[str, str] | None = None,
@@ -225,6 +231,7 @@ class IncidentEngine:
         )
         self.capabilities = capabilities
         self.model = model
+        self.vision_model = vision_model.strip()
         self.state_machine = state_machine or AgentStateMachine()
         self.owner_id = owner_id or str(uuid4())
         self.runtime_lifecycle = RuntimeLifecycle(
@@ -345,6 +352,8 @@ class IncidentEngine:
         ] if root_projects else []
         validated_attachments = validate_attachments(attachments or [])
         session = IncidentSession(
+            reasoning_model=self.model,
+            vision_model=self.vision_model,
             trace_contract_version=getattr(self.runtime, "incident_trace_version", 0),
             entry_contract_version=getattr(self.runtime, "investigation_entry_version", 0),
             id=session_id or str(uuid4()),
@@ -896,7 +905,7 @@ class IncidentEngine:
             )
         # 这些计数和标记限制本条用户命令内的咨询、纠错和总结机会。
         hermes_skill_rounds = 0
-        consecutive_search_repair_rounds = 0
+        repair_rounds: dict[str, int] = {}
         page_correction_used = False
         entry_repair_used = False
         data_fact_reviewed = False
@@ -1126,28 +1135,51 @@ class IncidentEngine:
                                  "继续时无需重复提供页面路径。"
                         ),
                     )
+                policy_rounds = repair_rounds.get(exc.policy, 0)
                 if (
                     not exc.retryable
-                    or consecutive_search_repair_rounds >= MAX_SEARCH_REPAIR_ROUNDS
+                    or policy_rounds >= MAX_SEARCH_REPAIR_ROUNDS
+                    or sum(repair_rounds.values()) >= MAX_REPAIR_ROUNDS_PER_RUN
                 ):
-                    return self._pause_at_boundary(
-                        session, command,
-                        message=(
-                            "ACE 拦截了一条不在只读白名单内的命令，已保存调查进展。"
-                            if exc.policy == "bounded_command"
-                            else search_policy_pause_message(exc.operation, exc.reason)
-                        ),
+                    if exc.policy == "bounded_command":
+                        pause = "ACE 拦截了一条不在只读白名单内的命令，已保存调查进展。"
+                    elif exc.policy == "invalid_decision":
+                        pause = decision_pause_message(exc.reason)
+                    else:
+                        pause = search_policy_pause_message(exc.operation, exc.reason)
+                    return self._pause_at_boundary(session, command, message=pause)
+                repair_rounds[exc.policy] = policy_rounds + 1
+                if exc.policy == "bounded_command":
+                    event_message = "Requested one bounded correction after a blocked Bash command."
+                    agent_note = (
+                        "ACE 拦截了一条不在只读白名单内的命令，未采纳该次结果；"
+                        "正在自动要求 Agent 改用允许的只读命令。"
                     )
-                consecutive_search_repair_rounds += 1
-                blocked_command = exc.policy == "bounded_command"
+                    pending_message = command_policy_repair_prompt(
+                        exc.reason, exc.operation_detail
+                    )
+                elif exc.policy == "invalid_decision":
+                    event_message = (
+                        "Requested one correction after an invalid structured decision."
+                    )
+                    agent_note = (
+                        "ACE 拒绝了上一轮的决策输出：结构不符合契约，未被采纳；"
+                        "正在自动要求 Agent 重新提交修正后的决策。"
+                    )
+                    pending_message = decision_repair_prompt(exc.reason)
+                else:
+                    event_message = (
+                        "Requested one bounded correction after a blocked source search."
+                    )
+                    agent_note = (
+                        "ACE 拦截了一次范围不合规的源码搜索，未采纳该次搜索结果；"
+                        "正在自动要求 Agent 缩小范围后继续调查。"
+                    )
+                    pending_message = search_policy_repair_prompt(exc.operation, exc.reason)
                 session.events.append(
                     AgentEvent(
                         type=EventType.POLICY_REPAIR_REQUESTED,
-                        message=(
-                            "Requested one bounded correction after a blocked Bash command."
-                            if blocked_command
-                            else "Requested one bounded correction after a blocked source search."
-                        ),
+                        message=event_message,
                         actor="host",
                         command_id=command.id,
                         correlation_id=run.id,
@@ -1155,27 +1187,13 @@ class IncidentEngine:
                             "policy": exc.policy,
                             "operation": exc.operation,
                             "reason": exc.reason,
-                            "repair_round": consecutive_search_repair_rounds,
+                            "repair_round": repair_rounds[exc.policy],
                             "workflow": "incident",
                         },
                     )
                 )
                 session.messages.append(
-                    ChatMessage(
-                        role=MessageRole.SYSTEM,
-                        content=(
-                            "ACE 拦截了一条不在只读白名单内的命令，未采纳该次结果；"
-                            "正在自动要求 Agent 改用允许的只读命令。"
-                            if blocked_command else
-                            "ACE 拦截了一次范围不合规的源码搜索，未采纳该次搜索结果；"
-                            "正在自动要求 Agent 缩小范围后继续调查。"
-                        ),
-                    )
-                )
-                pending_message = (
-                    command_policy_repair_prompt(exc.reason)
-                    if blocked_command
-                    else search_policy_repair_prompt(exc.operation, exc.reason)
+                    ChatMessage(role=MessageRole.SYSTEM, content=agent_note)
                 )
                 session.updated_at = utc_now()
                 self.sessions.save(session)
@@ -1202,7 +1220,7 @@ class IncidentEngine:
 
             # 一个通过校验的 Runtime 决策表示上一次纠错链已经结束；后续独立模型轮次
             # 可以重新获得一次有界纠正机会。
-            consecutive_search_repair_rounds = 0
+            repair_rounds = {}
             if (decision.assessment is None and not assessment_repair_used
                     and getattr(self.runtime, "incident_assessment_version", 0) >= 1
                     and decision.status == IncidentStatus.COMPLETED

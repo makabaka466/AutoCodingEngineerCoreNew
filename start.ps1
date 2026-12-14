@@ -38,11 +38,14 @@ $environmentNames = @(
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_MODEL",
     "AUTO_CODING_CLAUDE_COMMAND",
-    "AUTO_CODING_CLAUDE_MODEL"
+    "AUTO_CODING_CLAUDE_MODEL",
+    "AUTO_CODING_VISION_MODEL"
 )
 foreach ($name in $environmentNames) {
     $userValue = [Environment]::GetEnvironmentVariable($name, "User")
-    if (-not [string]::IsNullOrWhiteSpace($userValue)) {
+    # An explicitly cleared vision setting must also override a stale parent process.
+    if ((-not [string]::IsNullOrWhiteSpace($userValue)) -or
+        ($name -eq "AUTO_CODING_VISION_MODEL" -and $null -ne $userValue)) {
         [Environment]::SetEnvironmentVariable($name, $userValue, "Process")
     }
 }

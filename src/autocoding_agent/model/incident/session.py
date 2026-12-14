@@ -118,6 +118,8 @@ class IncidentSession(BaseModel):
     version: int = Field(default=0, ge=0)
     revision: int = Field(default=0, ge=0)
     runtime_session_id: str | None = None
+    reasoning_model: str = Field(default="", description="创建任务时选用的主模型。")
+    vision_model: str = Field(default="", description="独立识图模型，空值复用原单模型流程。")
     status: IncidentStatus | None = None
     last_decision: IncidentDecision | None = None
     located_page: LocatedPage | None = None

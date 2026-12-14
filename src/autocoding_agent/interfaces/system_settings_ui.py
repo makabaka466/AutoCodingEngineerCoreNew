@@ -241,6 +241,7 @@ class SystemSettingsDialog:
         self.model_command_var = tk.StringVar()
         self.model_endpoint_var = tk.StringVar()
         self.model_name_var = tk.StringVar()
+        self.vision_model_var = tk.StringVar()
         self.model_key_var = tk.StringVar()
         self.model_status_var = tk.StringVar()
         self.model_key_hint_var = tk.StringVar()
@@ -264,9 +265,29 @@ class SystemSettingsDialog:
         self._field_label(tab, "API 地址", 3)
         self.model_endpoint_entry = self._entry(tab, self.model_endpoint_var)
         self.model_endpoint_entry.grid(row=4, column=0, sticky="ew", padx=26, ipady=5)
-        self._field_label(tab, "模型名称", 5)
-        self.model_name_entry = self._entry(tab, self.model_name_var)
-        self.model_name_entry.grid(row=6, column=0, sticky="ew", padx=26, ipady=5)
+        models = tk.Frame(tab, bg=CARD)
+        models.grid(row=5, column=0, sticky="ew", padx=26, pady=(5, 0))
+        models.grid_columnconfigure((0, 2), weight=1, uniform="model")
+        self._inline_label(models, "推理模型", 0)
+        self._inline_label(models, "图片识别模型（可选）", 2)
+        self.model_name_entry = self._entry(models, self.model_name_var, width=1)
+        self.model_name_entry.grid(row=1, column=0, sticky="ew", ipady=5)
+        self.model_test_button = self._button(
+            models, "测试推理", lambda: self._test_model(False), PANEL, TEXT,
+        )
+        self.model_test_button.configure(padx=10, pady=5)
+        self.model_test_button.grid(row=1, column=1, padx=(8, 20))
+        self.vision_model_entry = self._entry(models, self.vision_model_var, width=1)
+        self.vision_model_entry.grid(row=1, column=2, sticky="ew", ipady=5)
+        self.vision_test_button = self._button(
+            models, "测试识图", lambda: self._test_model(True), PANEL, TEXT,
+        )
+        self.vision_test_button.configure(padx=10, pady=5)
+        self.vision_test_button.grid(row=1, column=3, padx=(8, 0))
+        tk.Label(
+            tab, text="图片识别模型留空时，推理模型直接读图。测试会实际调用模型。",
+            font=("Microsoft YaHei UI", 8), fg=MUTED, bg=CARD, anchor="w",
+        ).grid(row=6, column=0, sticky="ew", padx=26, pady=(4, 0))
         self._field_label(tab, "API Key", 7)
         self.model_key_entry = self._entry(tab, self.model_key_var, show="●")
         self.model_key_entry.grid(row=8, column=0, sticky="ew", padx=26, ipady=5)
@@ -730,12 +751,14 @@ class SystemSettingsDialog:
         else:
             self.model_save_button.pack(side="right", padx=(0, 8))
 
-    def _load_model_state(self, state: ModelSetupState) -> None:
+    def _load_model_state(self, state: ModelSetupState, *, detect_only: bool = False) -> None:
         installation = state.installation
         self.model_command_var.set(installation.command or self.model_command_var.get())
-        self.model_endpoint_var.set(state.endpoint)
-        self.model_name_var.set(state.model)
-        self.model_key_var.set("")
+        if not detect_only:
+            self.model_endpoint_var.set(state.endpoint)
+            self.model_name_var.set(state.model)
+            self.vision_model_var.set(state.vision_model)
+            self.model_key_var.set("")
         if installation.found:
             self._set_model_status(
                 f"已检测 Claude Code · {installation.version or '可用'}",
@@ -744,7 +767,7 @@ class SystemSettingsDialog:
         else:
             self._set_model_status(installation.error or "未检测到 Claude Code。", DANGER)
         self.model_key_hint_var.set(
-            "已配置密钥；留空保持不变。" if state.has_api_key else "请输入 API Key。"
+            "已配置密钥，留空保持不变。" if state.has_api_key else "请输入 API Key。"
         )
 
     def _load_embedding_state(self, state: EmbeddingSetupState) -> None:
@@ -838,7 +861,8 @@ class SystemSettingsDialog:
 
     def _detect_model(self) -> None:
         self._load_model_state(
-            self.model_service.inspect(self.model_command_var.get().strip() or None)
+            self.model_service.inspect(self.model_command_var.get().strip() or None),
+            detect_only=True,
         )
 
     def _browse_model(self) -> None:
@@ -851,12 +875,58 @@ class SystemSettingsDialog:
             self.model_command_var.set(selected)
             self._detect_model()
 
+    def _test_model(self, vision: bool) -> None:
+        """在主线程快照草稿，后台仅使用测试凭据和临时数据，不覆盖当前配置。"""
+        controls = (
+            self.model_test_button, self.vision_test_button, self.model_save_button,
+            self.model_name_entry, self.vision_model_entry, self.model_command_entry,
+            self.model_endpoint_entry, self.model_key_entry, self.model_detect_button,
+            self.model_browse_button,
+        )
+        for control in controls:
+            control.configure(state="disabled")
+        role = "图片识别" if vision else "推理"
+        model = self.vision_model_var.get().strip() if vision else ""
+        model = model or self.model_name_var.get().strip()
+        command = self.model_command_var.get()
+        endpoint = self.model_endpoint_var.get()
+        key = self.model_key_var.get()
+        results: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._set_model_status(f"正在测试{role}模型 · {model}", ACCENT)
+
+        def work() -> None:
+            try:
+                result = self.model_service.test(
+                    command=command, endpoint=endpoint, model=model, api_key=key, vision=vision,
+                )
+                results.put((result, SUCCESS))
+            except ModelSetupError as exc:
+                results.put((str(exc), DANGER))
+            except Exception:
+                results.put((f"{role}模型测试失败，请检查 Claude Code 和模型配置。", DANGER))
+
+        def finish() -> None:
+            if not self.window.winfo_exists():
+                return
+            try:
+                message, color = results.get_nowait()
+            except queue.Empty:
+                self.window.after(100, finish)
+                return
+            for control in controls:
+                control.configure(state="normal")
+            self._set_model_status(message, color)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.window.after(100, finish)
+
     def _save_model(self) -> None:
         try:
             state = self.model_service.save(
                 command=self.model_command_var.get(),
                 endpoint=self.model_endpoint_var.get(),
                 model=self.model_name_var.get(),
+                vision_model=self.vision_model_var.get(),
                 api_key=self.model_key_var.get(),
             )
         except ModelSetupError as exc:
@@ -867,7 +937,7 @@ class SystemSettingsDialog:
             return
         self.model_state = state
         self._load_model_state(state)
-        self._set_model_status("模型配置已保存并立即生效。", SUCCESS)
+        self._set_model_status("模型配置已保存，新任务将使用此配置。", SUCCESS)
         if self.on_model_saved:
             self.on_model_saved(state)
         if self.required_model_setup:

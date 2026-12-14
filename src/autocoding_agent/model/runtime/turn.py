@@ -26,6 +26,18 @@ class AgentUsage(BaseModel):
 
 class RuntimeTurn(BaseModel):
     session_id: str
+    model_override: str | None = Field(
+        default=None, description="本次子进程选用的模型。留空时沿用旧版单模型设置。",
+    )
+    vision_only: bool = Field(
+        default=False, description="仅识别临时目录中本次授权的图片，不能续接调查会话。",
+    )
+    model_call_offset: int = Field(
+        default=0, ge=0, description="本轮此前识图及复核已消耗的模型调用次数。",
+    )
+    cost_offset_usd: float = Field(
+        default=0, ge=0, allow_inf_nan=False, description="本轮此前已消耗的模型费用（美元）。",
+    )
     runtime_session_id: str | None = None
     new_session_id: str | None = Field(
         default=None,

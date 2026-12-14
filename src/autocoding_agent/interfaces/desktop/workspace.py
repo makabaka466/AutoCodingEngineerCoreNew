@@ -422,7 +422,7 @@ class DesktopClient:
         self._displayed_conversation = None
         self._conversation_positions: dict[tuple, float] = {}
         self.history_search_var = tk.StringVar()
-        self._model_ready_cache = window_group[0]._model_ready_cache if window_group else None
+        self._model_state = window_group[0]._model_state if window_group else None
         self._database_ready_cache = window_group[0]._database_ready_cache if window_group else None
         self._history_generation = 0
         self._history_updates: dict[str, SessionSummary] | None = None
@@ -726,6 +726,7 @@ class DesktopClient:
             workflow_detail=self.workflow_detail_var, open_analysis=self._open_analysis,
         )
         self._chat_renderer = chat.renderer
+        self.token_var = chat.token_var
         self.activity_detail_label = chat.activity_detail_label
         self.activity_dot = chat.activity_dot
         self.activity_dot_oval = chat.activity_dot_oval
@@ -1036,14 +1037,13 @@ class DesktopClient:
             fg=COLORS["success"] if knowledge_count else COLORS["muted"]
         )
 
-        if self._model_ready_cache is None:
+        if self._model_state is None:
             try:
-                model_state = self.setup_service.inspect()
-                self._model_ready_cache = model_state.ready
-                self.model_shortcut.configure(text=model_state.model[:28] or "模型设置")
+                self._model_state = self.setup_service.inspect()
+                self._sync_model_shortcut()
             except Exception:
-                self._model_ready_cache = False
-        model_ready = self._model_ready_cache
+                self._model_state = None
+        model_ready = self._model_state is not None and self._model_state.ready
         self.model_health_var.set("可用" if model_ready else "未配置")
         self.model_health_label.configure(fg=COLORS["success"] if model_ready else COLORS["muted"])
 
@@ -1824,8 +1824,27 @@ class DesktopClient:
             raise TypeError("Incident flow returned an invalid session.")
         self._render_incident_session(session)
 
+    def _set_token_count(self, usage) -> None:
+        """在「对话记录」旁展示本会话已消耗的 input + output tokens。"""
+        total = (usage.input_tokens + usage.output_tokens) if usage else 0
+        self.token_var.set(f"已消耗 {total:,} tokens" if total else "")
+
+    def _sync_model_shortcut(self) -> None:
+        """已创建的会话显示创建时选择的模型，新会话显示最新配置。"""
+        session = self._displayed_session
+        if session and session.reasoning_model:
+            name, vision = session.reasoning_model, session.vision_model
+        elif self._model_state:
+            name, vision = self._model_state.model, self._model_state.vision_model
+        else:
+            name, vision = "", ""
+        label = f"{name[:21]} · 双模型" if vision else name[:28]
+        self.model_shortcut.configure(text=label or "模型设置")
+
     def _render_welcome(self) -> None:
         self._displayed_session = None
+        self._sync_model_shortcut()
+        self.token_var.set("")
         self._restore_analysis(None)
         self._show_incident_details = False
         self.incident_actions.grid_remove()
@@ -1857,6 +1876,8 @@ class DesktopClient:
 
     def _render_session(self, session: AgentSession) -> None:
         self._displayed_session = session
+        self._sync_model_shortcut()
+        self._set_token_count(session.last_usage)
         self.incident_actions.grid_remove()
         self.transcript.tag_configure("assistant_message", spacing1=7, spacing3=9)
         self.remediation_button.grid_remove()
@@ -1944,6 +1965,8 @@ class DesktopClient:
 
     def _render_incident_session(self, session: IncidentSession, *, refresh_analysis=True) -> None:
         self._displayed_session = session
+        self._sync_model_shortcut()
+        self._set_token_count(session.last_usage)
         self.incident_actions.grid()
         self.transcript.tag_configure("assistant_message", spacing1=2, spacing3=3)
         entries: list[tuple[str, str]] = []
@@ -2566,20 +2589,25 @@ class DesktopClient:
             )
 
     def _apply_model_configuration(self, state: ModelSetupState) -> None:
-        """Rebuild runtimes so the newly saved provider values apply immediately."""
+        """同步所有已打开页面的配置，仅为没有绑定任务的流程重建运行时。"""
 
         if not state.ready:
             self.status_var.set("模型配置尚未就绪。")
             return
-        self._model_ready_cache = state.ready
+        for page in self._window_group:
+            if page._closed:
+                continue
+            page._model_state = state
+            page._sync_model_shortcut()
+            if page._applications_injected or page._busy:
+                continue
+            if not page._flow_session_ids[FlowKind.DEVELOPMENT]:
+                page.application = page._build_current_development_application()
+            if not page._flow_session_ids[FlowKind.INCIDENT]:
+                page.incident_application = page._build_current_incident_application()
         if not self._applications_injected:
-            if not self._flow_session_ids[FlowKind.DEVELOPMENT]:
-                self.application = self._build_current_development_application()
-            if not self._flow_session_ids[FlowKind.INCIDENT]:
-                self.incident_application = self._build_current_incident_application()
-            self._incident_application_injected = False
             self._load_recent_sessions(select_current=bool(self.session_id))
-        self.status_var.set("模型配置已保存并立即生效。")
+        self.status_var.set("模型配置已保存。已有任务保留原模型，新任务使用新配置。")
         self._refresh_overview()
         self._sync_controls()
 

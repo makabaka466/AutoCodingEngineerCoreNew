@@ -17,6 +17,10 @@ from autocoding_agent.adapters.execution_scheduler import (
 from autocoding_agent.core.artifacts.recorder import ArtifactRecorder
 from autocoding_agent.core.audit.recorder import DecisionRecorder
 from autocoding_agent.core.command_policy import command_policy_repair_prompt
+from autocoding_agent.core.decision_policy import (
+    decision_pause_message,
+    decision_repair_prompt,
+)
 from autocoding_agent.core.handlers import (
     HandlerContext,
     HandlerRegistry,
@@ -26,6 +30,7 @@ from autocoding_agent.core.handlers import (
 )
 from autocoding_agent.core.policies import ExecutionPolicy
 from autocoding_agent.core.search_policy import (
+    MAX_REPAIR_ROUNDS_PER_RUN,
     MAX_SEARCH_REPAIR_ROUNDS,
     search_policy_pause_message,
     search_policy_repair_prompt,
@@ -49,6 +54,7 @@ from autocoding_agent.model.conversation.message import (
 from autocoding_agent.model.development.decision import AgentDecision, AgentStatus
 from autocoding_agent.model.development.outcome import AgentOutcome
 from autocoding_agent.model.development.session import AgentSession
+from autocoding_agent.model.incident.session import IncidentSession
 from autocoding_agent.model.investigation.assessment import RESULT_LABELS, WorkflowAssessment
 from autocoding_agent.model.investigation.entry import InvestigationEntry
 from autocoding_agent.model.runtime.activity import RunStatus, RuntimeRunRecord
@@ -158,6 +164,7 @@ class AgentEngine:
         database: DatabaseReader | None = None,
         database_reference: str | None = None,
         max_query_rounds: int = 2,
+        max_query_repair_rounds: int = 1,
         max_replan_rounds: int = 2,
         owner_id: str | None = None,
         knowledge_retriever: KnowledgeRetriever | None = None,
@@ -166,11 +173,14 @@ class AgentEngine:
         source_incident_current: Callable[[AgentSession], bool] | None = None,
         *,
         database_access: TaskDatabaseAccess | None = None,
+        vision_model: str = "",
         scheduler: ExecutionScheduler | None = None,
         stop_control: StopControl | None = None,
     ) -> None:
         if max_query_rounds < 1 or max_query_rounds > 5:
             raise ValueError("max_query_rounds must be between 1 and 5")
+        if max_query_repair_rounds < 0 or max_query_repair_rounds > 3:
+            raise ValueError("max_query_repair_rounds must be between 0 and 3")
         if max_replan_rounds < 1 or max_replan_rounds > 10:
             raise ValueError("max_replan_rounds must be between 1 and 10")
         if max_hermes_skill_rounds < 1 or max_hermes_skill_rounds > 2:
@@ -181,6 +191,7 @@ class AgentEngine:
         self.skills = skills
         self.policy = policy
         self.model = model
+        self.vision_model = vision_model.strip()
         self.state_machine = state_machine or AgentStateMachine()
         self.handlers = handlers or HandlerRegistry(
             [
@@ -201,6 +212,7 @@ class AgentEngine:
             sessions, "database", None,
         )
         self.max_query_rounds = max_query_rounds
+        self.max_query_repair_rounds = max_query_repair_rounds
         self.max_replan_rounds = max_replan_rounds
         self.owner_id = owner_id or str(uuid4())
         self.runtime_lifecycle = RuntimeLifecycle(
@@ -223,6 +235,7 @@ class AgentEngine:
         message: str,
         project: str | None = None,
         *,
+        source_incident: IncidentSession | None = None,
         source_incident_key: str | None = None,
         source_incident_revision: int | None = None,
         source_solution_number: int | None = None,
@@ -255,6 +268,8 @@ class AgentEngine:
             raise ValueError("Task message cannot be empty.")
         attachments = validate_attachments(attachments or [])
         session = AgentSession(
+            reasoning_model=self.model,
+            vision_model=self.vision_model,
             id=session_id or str(uuid4()),
             workspace=str(canonical),
             goal=message.strip(),
@@ -302,6 +317,8 @@ class AgentEngine:
             )
         )
         self.database_access.bind(session)
+        if source_incident is not None:
+            self.database_access.validate_handoff(source_incident, session)
         self.sessions.create(session)
         return self._run_command(
             session, message.strip(), AgentMode.INSPECT, command, progress_sink, attachments
@@ -440,10 +457,9 @@ class AgentEngine:
                     data={"action": "write_scope_approved", "project_ids": writable},
                 ))
         mode = AgentMode.IMPLEMENT if approval.scope == ApprovalScope.MODIFY else AgentMode.VERIFY
-        # 写/验证阶段不复用 inspect 的完整工具历史。审批 JSON 与当前任务理解已包含
-        # 目标和约束；新会话避免旧读取结果在每次调用中重复计费。历史截图仍按路径挂载，
+        # 写/验证阶段复用 inspect 的运行时会话，模型无需重新 Read 已核对过的文件；
+        # 审批 JSON 与当前任务理解已包含目标和约束。历史截图仍按路径挂载，
         # 模型需要某个视觉细节时自行 Read 原图。
-        session.runtime_session_id = None
         prior_images = session_image_paths(session)
         image_note = ""
         if prior_images:
@@ -850,9 +866,12 @@ class AgentEngine:
             database_access=self.database_access, sessions=self.sessions,
             state_machine=self.state_machine, stop_requested=self._stop_requested,
             max_query_rounds=self.max_query_rounds,
+            max_query_repair_rounds=self.max_query_repair_rounds,
         )
+        # 每条命令各自拥有独立的 SQL 纠错额度，不因上一次命令耗尽而永久失效。
+        session.query_repair_rounds = 0
         hermes_skill_rounds = 0
-        consecutive_search_repair_rounds = 0
+        repair_rounds: dict[str, int] = {}
         entry_repair_used = False
         approval_repair_used = False
         budget_closure_requested = False
@@ -880,7 +899,7 @@ class AgentEngine:
             new_session_id = None
             if existing_runtime_session_id is None:
                 # 启动前先保存预分配的 Claude 会话 ID，避免超时后把可能产生副作用的首轮
-                # 错误地当成新会话再次执行。写/验证阶段不复用 inspect 的旧会话。
+                # 错误地当成新会话再次执行。
                 new_session_id = run.id
                 session.runtime_session_id = new_session_id
             self.sessions.save(session)
@@ -907,6 +926,7 @@ class AgentEngine:
                 handler_result = handler.execute(
                     HandlerContext(
                         session_id=session.id,
+                        approved_execution=session.approved_execution,
                         runtime_session_id=existing_runtime_session_id,
                         workspace=session.workspace,
                         user_message=pending_message,
@@ -961,25 +981,52 @@ class AgentEngine:
                     # 不自动开新轮绕过总预算；继续入口会核对已保存的证据及文件指纹。
                     # 写阶段可能已产生文件变更，仍交给下面的恢复路径处理。
                     return self._pause_at_boundary(session, command, message=str(exc))
-                if (
+                repair_allowed = (
                     isinstance(exc, RuntimePolicyBlockedError)
                     and mode == AgentMode.INSPECT
                     and exc.retryable
-                    and consecutive_search_repair_rounds < MAX_SEARCH_REPAIR_ROUNDS
-                ):
-                    consecutive_search_repair_rounds += 1
-                    blocked_command = exc.policy == "bounded_command"
+                    and repair_rounds.get(exc.policy, 0) < MAX_SEARCH_REPAIR_ROUNDS
+                    and sum(repair_rounds.values()) < MAX_REPAIR_ROUNDS_PER_RUN
+                )
+                if repair_allowed:
+                    repair_rounds[exc.policy] = repair_rounds.get(exc.policy, 0) + 1
+                    if exc.policy == "bounded_command":
+                        event_message = (
+                            "Requested one bounded correction after a blocked Bash command."
+                        )
+                        agent_note = (
+                            "ACE blocked one Bash command outside the read-only allowlist and "
+                            "accepted no results; it is asking the Agent to use an allowed "
+                            "read-only command."
+                        )
+                        pending_message = command_policy_repair_prompt(
+                            exc.reason, exc.operation_detail
+                        )
+                    elif exc.policy == "invalid_decision":
+                        event_message = (
+                            "Requested one correction after an invalid structured decision."
+                        )
+                        agent_note = (
+                            "ACE rejected the previous decision because its structure did not "
+                            "match the contract; it is asking the Agent to resubmit a corrected "
+                            "decision."
+                        )
+                        pending_message = decision_repair_prompt(exc.reason)
+                    else:
+                        event_message = (
+                            "Requested one bounded correction after a blocked source search."
+                        )
+                        agent_note = (
+                            "ACE blocked one out-of-policy source search and accepted no results; "
+                            "it is asking the Agent to retry with a narrower read-only search."
+                        )
+                        pending_message = search_policy_repair_prompt(
+                            exc.operation, exc.reason
+                        )
                     session.events.append(
                         AgentEvent(
                             type=EventType.POLICY_REPAIR_REQUESTED,
-                            message=(
-                                "Requested one bounded correction after a blocked Bash command."
-                                if blocked_command
-                                else (
-                                    "Requested one bounded correction after a blocked source "
-                                    "search."
-                                )
-                            ),
+                            message=event_message,
                             actor="host",
                             command_id=command.id,
                             correlation_id=run.id,
@@ -987,42 +1034,25 @@ class AgentEngine:
                                 "policy": exc.policy,
                                 "operation": exc.operation,
                                 "reason": exc.reason,
-                                "repair_round": consecutive_search_repair_rounds,
+                                "repair_round": repair_rounds[exc.policy],
                                 "workflow": "development",
                             },
                         )
                     )
                     session.messages.append(
-                        ChatMessage(
-                            role=MessageRole.SYSTEM,
-                            content=(
-                                "ACE blocked one Bash command outside the read-only allowlist and "
-                                "accepted no results; it is asking the Agent to use an allowed "
-                                "read-only command."
-                                if blocked_command else
-                                "ACE blocked one out-of-policy source search and accepted no "
-                                "results; it is asking the Agent to retry with a narrower "
-                                "read-only search."
-                            ),
-                        )
-                    )
-                    pending_message = (
-                        command_policy_repair_prompt(exc.reason)
-                        if blocked_command
-                        else search_policy_repair_prompt(exc.operation, exc.reason)
+                        ChatMessage(role=MessageRole.SYSTEM, content=agent_note)
                     )
                     session.updated_at = utc_now()
                     self.sessions.save(session)
                     continue
                 if isinstance(exc, RuntimePolicyBlockedError) and mode == AgentMode.INSPECT:
-                    return self._pause_at_boundary(
-                        session, command,
-                        message=(
-                            "ACE 拦截了一条不在只读白名单内的命令，已保存任务进展。"
-                            if exc.policy == "bounded_command"
-                            else search_policy_pause_message(exc.operation, exc.reason)
-                        ),
-                    )
+                    if exc.policy == "bounded_command":
+                        pause = "ACE 拦截了一条不在只读白名单内的命令，已保存任务进展。"
+                    elif exc.policy == "invalid_decision":
+                        pause = decision_pause_message(exc.reason)
+                    else:
+                        pause = search_policy_pause_message(exc.operation, exc.reason)
+                    return self._pause_at_boundary(session, command, message=pause)
                 if mode == AgentMode.IMPLEMENT:
                     implementation_audit.record_check(session, command.id, interrupted=True)
                     implementation_audit.capture_after_failure(session, command.id)
@@ -1039,7 +1069,7 @@ class AgentEngine:
 
             # 一个通过校验的 Runtime 决策表示上一次纠错链已经结束；后续独立调查轮次
             # 可以重新获得一次有界纠正机会。
-            consecutive_search_repair_rounds = 0
+            repair_rounds = {}
 
             self.runtime_lifecycle.finish(
                 session,

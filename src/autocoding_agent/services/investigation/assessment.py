@@ -12,6 +12,7 @@ from autocoding_agent.model.investigation.assessment import (
     ResultKind,
     TaskAnalysis,
     WorkflowAssessment,
+    WorkflowEvidence,
 )
 from autocoding_agent.model.task.event import AgentEvent, EventType
 from autocoding_agent.model.task.progress import ProgressPhase
@@ -107,12 +108,36 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
         )
     )
     events = cycle_events(session)
-    # 新的写阶段会使旧验证失效；同一轮内重新修改也必须重新验证。
+    # 新审批与重新修改均撤销旧验证依据，避免同名工具调用沿用旧结果。
     validation_start = 0
     for index, event in enumerate(events):
-        if event.type.value == "state_transitioned" and event.data.get("to") == "implementing":
+        if (event.type.value == "state_transitioned"
+                and event.data.get("to") in {"implementing", "verifying"}):
             validation_start = index + 1
     scope = ProjectScope.from_session(session)
+    approval = getattr(session, "approved_execution", None) if mode == "verify" else None
+    checks = [
+        event for event in events[validation_start:]
+        if event.type == EventType.TOOL_FINISHED
+        and str(event.data.get("tool_name", "")).casefold() == "bash"
+        and (approval is None or event.data.get("verification_approval") == approval.id)
+    ] if mode == "verify" else []
+    successful_checks = {
+        event.id for event in checks
+        if event.data.get("is_error") is False
+        and type(event.data.get("exit_code")) is int and event.data["exit_code"] == 0
+        and (len(scope.entries) == 1 or scope.root_for_project(event.data.get("project_id")))
+    }
+    # 宿主已实际执行过的检查，即使模型漏引也不能消失，尤其是失败的检查。
+    if approval is not None:
+        cited = {item.reference for item in assessment.evidence if item.kind == "validation"}
+        for event in checks:
+            ref = event.data.get("tool_use_id")
+            if ref and ref not in cited and len(assessment.evidence) < 12:
+                assessment.evidence.append(WorkflowEvidence(
+                    kind="validation", reference=ref, project_id=event.data.get("project_id"),
+                ))
+                cited.add(ref)
     for item in assessment.evidence:
         item.event_id, item.verified = None, False
         located = None
@@ -129,7 +154,7 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
                     located = None
             if located is not None:
                 model_project = located.entry.project_id
-        eligible = events[validation_start:] if item.kind == "validation" else events
+        eligible = checks if item.kind == "validation" else events
         for event in reversed(eligible):
             data = event.data
             if item.kind == "query":
@@ -183,18 +208,10 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
                 )
             else:
                 event_project = data.get("project_id")
-                project_match = (
-                    (model_project == event_project)
-                    if model_project and event_project
-                    else (not model_project or len(scope.entries) == 1)
-                )
                 matched = (
-                    event.type.value == "tool_finished"
-                    and str(data.get("tool_name", "")).casefold() == "bash"
-                    and data.get("tool_use_id") == item.reference
-                    and not data.get("is_error", True)
-                    and data.get("exit_code") == 0
-                    and project_match
+                    data.get("tool_use_id") == item.reference
+                    and event.id in successful_checks
+                    and (not model_project or event_project == model_project)
                 )
             if matched:
                 if item.kind == "code":
@@ -202,6 +219,8 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
                     item.project_id = data.get("project_id") or model_project
                 elif item.kind == "query":
                     item.project_id = matched_row.get("project_id") or model_project
+                elif item.kind == "validation":
+                    item.project_id = data.get("project_id")
                 item.event_id, item.verified = event.id, True
                 if item.project_id:
                     touched = getattr(session, "touched_project_ids", None)
@@ -232,12 +251,39 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
         elif mode == "implement":
             assessment.result = ResultKind.MODIFIED_UNVERIFIED
         elif mode == "verify":
+            report = getattr(session, "implementation_report", None)
+            required = set(approval.planned_projects if approval else ())
+            if report:
+                required.update(report.project_changed_paths)
+            if "primary" in required and not scope.root_for_project("primary"):
+                required.remove("primary")
+                primary = scope.project_for_root(scope.primary_root)
+                if primary:
+                    required.add(primary)
+            passed = {item.project_id for item in assessment.evidence
+                      if item.kind == "validation" and item.verified}
+            failed = {e.data.get("project_id") or "未归属" for e in checks
+                      if e.id not in successful_checks}
+            pending = sorted(required - passed - failed)
+            gaps = []
+            if failed:
+                gaps.append("验证未通过：" + "、".join(sorted(failed)))
+            if pending:
+                gaps.append("缺少成功验证的项目：" + "、".join(pending))
+            if approval:
+                # 一个项目可有多条命令，缺掉任意一条结果也不能宣告全部通过。
+                actions = json.loads(approval.approval_json).get("proposed_actions", [])
+                if len(checks) != len({item.strip() for item in actions}):
+                    gaps.append("验证命令记录与审批数量不符，请核对本次执行记录。")
+            if not checks and not gaps:
+                gaps.append("本次没有可核对的验证命令记录。")
+            assessment.missing = [*gaps, *assessment.missing][:6]
             if not (
                 assessment.result == ResultKind.VERIFIED
                 and not assessment.verification_pending
                 and not assessment.user_questions
                 and not assessment.missing
-                and any(item.kind == "validation" and item.verified for item in assessment.evidence)
+                and passed
                 and all(item.verified for item in assessment.evidence)
             ):
                 assessment.result = ResultKind.MODIFIED_UNVERIFIED
@@ -264,12 +310,15 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
         assessment.phase = ProgressPhase.FAILED
     elif decision.status.value == "hermes_skill_required":
         assessment.phase = ProgressPhase.CONSULTING_ENGINEERING_EXPERIENCE
-    if any(not item.verified for item in assessment.evidence):
+    if any(not item.verified for item in assessment.evidence) and not (
+        mode == "verify" and assessment.missing
+    ):
         gap = "部分证据引用未关联本轮成功操作，或文件已变化；相关结论仍需核验。"
         if gap not in assessment.missing and len(assessment.missing) < 6:
             assessment.missing.append(gap)
     if requested_result in {ResultKind.CAUSE_CONFIRMED, ResultKind.VERIFIED}:
-        if assessment.result != requested_result and len(assessment.missing) < 6:
+        if (assessment.result != requested_result and len(assessment.missing) < 6
+                and (mode != "verify" or not assessment.missing)):
             assessment.missing.append("未满足已确认结果所需的本轮可核对证据和验证条件。")
     return assessment
 

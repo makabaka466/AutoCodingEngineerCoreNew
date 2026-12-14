@@ -266,6 +266,16 @@ def separate_related_pages(
              and event.data.get("is_error") is False]
     delivered = {event.data.get("image_number") for event in reads
                  if event.command_id == command_id and event.data.get("image_delivered")}
+    if session.vision_model:
+        # 复用图证时核对首次实际读图事件，不能伪造本轮 Read 或凭模型声称已看图。
+        origins = {e.id: e.data.get("image_sha256") for e in session.events
+                   if e.type == EventType.TOOL_FINISHED and e.data.get("image_delivered")}
+        delivered = {
+            number for number, image in enumerate(attachments, 1)
+            for proof in session.image_evidence
+            if proof.attachment_id == image.id and proof.number == number
+            and proof.sha256 and origins.get(proof.read_event_id) == proof.sha256
+        }
     primary = {path.replace("\\", "/").casefold() for path in decision.entry.source_paths}
     listed_paths = {p.replace("\\", "/").casefold() for p in decision.page.source_paths}
     if not primary.intersection(listed_paths):

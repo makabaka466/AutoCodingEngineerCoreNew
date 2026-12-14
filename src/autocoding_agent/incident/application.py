@@ -310,6 +310,7 @@ def build_incident_application(
             knowledge_root=PROJECT_KNOWLEDGE_ROOT / "incident",
         ),
         model=configured.claude_model,
+        vision_model=configured.vision_model,
         state_machine=state_machine,
         owner_id=owner_id,
         knowledge_retriever=(

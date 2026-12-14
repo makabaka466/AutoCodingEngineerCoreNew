@@ -113,7 +113,18 @@ def assess_decision(
     database_access: TaskDatabaseAccess, progress_sink: ProgressSink | None,
 ) -> None:
     supplied_assessment = decision.assessment is not None
+    claimed_result = decision.assessment.result if supplied_assessment else ResultKind.UNSPECIFIED
     decision.assessment = bind_assessment(session, decision, mode=mode.value)
+    if (mode == AgentMode.VERIFY and decision.status == AgentStatus.COMPLETED
+            and claimed_result in {ResultKind.VERIFIED, ResultKind.UNSPECIFIED}
+            and decision.assessment.result != ResultKind.VERIFIED):
+        # 公开回复和详情必须与核验后的等级一致，不能把模型的“全部通过”保留在首屏。
+        gaps = decision.assessment.missing + decision.assessment.verification_pending
+        summary = "修改尚未完成验证。"
+        if gaps:
+            summary += "\n" + "\n".join(f"- {gap}" for gap in gaps)
+        decision.message = decision.test_summary = summary
+        decision.assessment.reason = "本轮尚未确认所有修改均已通过验证。"
     if mode == AgentMode.IMPLEMENT and session.implementation_report:
         report = session.implementation_report
         decision.message += "\n\n" + report_text(report)

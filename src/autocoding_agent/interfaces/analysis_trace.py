@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -17,6 +18,12 @@ def public_text(value: object, limit: int = 1600) -> str:
     """兼容历史记录，展示前沿用运行时脱敏并明确标注截短。"""
     text = _redact("" if value is None else str(value)).strip()
     return text[:limit] + ("…（已截短）" if len(text) > limit else "")
+
+
+def _model_label(value: object) -> str:
+    """仅显示模型标识，历史配置误填的 URL、路径和凭据不进入详情。"""
+    name = public_text(value, 100)
+    return name if re.fullmatch(r"[\w][\w.:+-]*(?:/[\w][\w.:+-]*)?", name) else ""
 
 
 def _query_detail(row: dict) -> str:
@@ -165,7 +172,55 @@ class AnalysisTrace:
         kind, data = event.type.value, event.data
         source, title, summary, detail, group = "系统记录", "", "", "", ""
         failed = False
-        if kind == "runtime_activity" and data.get("kind") == "assistant_message":
+        if data.get("mode") == "vision" and kind in {
+            "runtime_started", "runtime_completed", "runtime_failed", "runtime_interrupted",
+        }:
+            # 识图调用单独按图号记录状态，避免与主模型摘要或原始运行错误重复。
+            return None
+        if kind == "runtime_started" and data.get("model"):
+            title = "推理模型"
+            model = _model_label(data["model"])
+            summary = f"开始推理 · {model}" if model else "开始推理"
+        elif kind == "runtime_activity" and data.get("kind") == "vision":
+            # 仅投影宿主核对后的图号和状态，不回显识图原文、临时路径或异常堆栈。
+            status = str(data.get("status"))
+            label = {
+                "started": "正在识别", "recognized": "识别完成", "reviewed": "定向复核完成",
+                "cached": "复用已有识别结果", "failed": "识别失败",
+                "retrying": "正在补读", "incomplete": "本次未取得识别结果",
+            }.get(status)
+            numbers = data.get("image_numbers")
+            if event.actor != "host" or not label or not isinstance(numbers, list):
+                return None
+            images = "、".join(f"图{n}" for n in numbers if type(n) is int and n > 0)
+            title = "图片识别"
+            failed = status == "failed"
+            if failed:
+                label = {
+                    "unavailable": "附件不可用", "changed": "图片已变化",
+                    "incomplete": "未取得完整识别结果", "runtime": "识图调用失败",
+                    "budget": "本轮识图额度已用完", "interrupted": "识图已停止",
+                }.get(str(data.get("reason")), label)
+            summary = f"{images or '图片'} · {label}"
+            lines = [summary]
+            model = _model_label(data.get("model"))
+            if model:
+                lines.append(f"识图模型 · {model}")
+            duration = data.get("duration_ms")
+            if type(duration) is int and duration > 0:
+                lines.append(f"耗时 {duration} 毫秒")
+            usage = data.get("usage")
+            if isinstance(usage, dict) and status != "cached":
+                for field_name, name in (("input_tokens", "输入"), ("output_tokens", "输出"),
+                                         ("cache_read_tokens", "缓存读取")):
+                    count = usage.get(field_name)
+                    if type(count) is int and count >= 0:
+                        lines.append(f"{name} {count} tokens")
+                cost = usage.get("cost_usd")
+                if type(cost) in (int, float) and cost >= 0:
+                    lines.append(f"费用 {cost:.6f} 美元")
+            detail = "\n".join(lines)
+        elif kind == "runtime_activity" and data.get("kind") == "assistant_message":
             text = event.message.strip()
             # 结构化最终决定已由decision_recorded展示，避免把协议JSON当分析说明。
             if not text or text.startswith(("{", "```json")):
@@ -199,9 +254,11 @@ class AnalysisTrace:
             elif target.casefold() == "<outside_workspace>":
                 target = "工作区外路径（已脱敏）"
             summary = f"{target} · {status}"
-            detail = "\n".join(f"{label}：{public_text(data[name], 800)}" for name, label in (
-                ("path", "路径"), ("pattern", "搜索内容"), ("command", "命令"),
-            ) if data.get(name))
+            detail = target if data.get("image_number") else "\n".join(
+                f"{label}：{public_text(data[name], 800)}" for name, label in (
+                    ("path", "路径"), ("pattern", "搜索内容"), ("command", "命令"),
+                ) if data.get(name)
+            )
             detail += f"\n结果：{status}\n记录：{event.id[:8]}"
             if tool.casefold() == "bash":
                 detail += "\n命令返回状态不等于功能验收通过。"

@@ -29,10 +29,15 @@ class TranscriptPanel:
         transcript_frame.grid_columnconfigure(0, weight=1)
         chat_toolbar = tk.Frame(transcript_frame, bg=COLORS["surface"])
         chat_toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(4, 8))
+        self.token_var = tk.StringVar(self.transcript_panel, value="")
         tk.Label(
             chat_toolbar, text="对话记录", bg=COLORS["surface"], fg=COLORS["muted"],
             font=("Microsoft YaHei UI", 9, "bold"),
         ).pack(side="left")
+        tk.Label(
+            chat_toolbar, textvariable=self.token_var, bg=COLORS["surface"],
+            fg=COLORS["subtle"], font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(10, 0))
         for label, action in (
             ("收起长文", lambda: self.renderer.collapse_all()),
             ("展开全部", lambda: self.renderer.expand_all()),

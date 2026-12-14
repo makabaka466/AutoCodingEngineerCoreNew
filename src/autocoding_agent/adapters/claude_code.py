@@ -22,9 +22,17 @@ from pydantic import BaseModel, ValidationError
 from autocoding_agent.adapters.process_options import hidden_window_options
 from autocoding_agent.config import Settings, resolve_claude_command
 from autocoding_agent.core.command_policy import BashCommandGuard, BashPolicyViolation
-from autocoding_agent.core.models import AgentDecision, AgentUsage, RuntimeResult, RuntimeTurn
+from autocoding_agent.core.models import (
+    AgentDecision,
+    AgentMode,
+    AgentUsage,
+    RuntimeResult,
+    RuntimeTurn,
+)
 from autocoding_agent.core.runtime.models import RuntimeActivity, RuntimeEventKind
 from autocoding_agent.core.search_policy import BoundedSearchGuard, SearchPolicyViolation
+from autocoding_agent.core.validation_targets import command_project as _bash_command_project
+from autocoding_agent.incident_attachments import SUPPORTED_IMAGE_SUFFIXES
 from autocoding_agent.ports.runtime import (
     RuntimeEventSink,
     RuntimeInterruptedError,
@@ -74,20 +82,22 @@ class ClaudeCodeCommandPolicyError(ClaudeCodeError, RuntimePolicyBlockedError):
             operation="Bash",
             reason=violation.reason,
             retryable=violation.retryable,
+            operation_detail=_redact(violation.command[:200]),
         )
 
 
 class ClaudeCodeModelCallBudgetError(ClaudeCodeError, RuntimePolicyBlockedError):
     """A run reached the host's model-call budget before the agent stopped."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, cost: bool = False) -> None:
+        reached = "本轮模型费用预算已用完" if cost else f"本轮模型调用已达 {limit} 次上限"
         RuntimePolicyBlockedError.__init__(
             self,
-            f"本轮模型调用已达 {limit} 次上限，已保存当前进展。"
+            f"{reached}，已保存当前进展。"
             "可点击继续任务，先核对已有证据，再处理未解决的问题；无需重复提供上下文。",
             policy="model_call_budget",
             operation="model",
-            reason=f"model calls exceeded {limit}",
+            reason="model cost budget exhausted" if cost else f"model calls exceeded {limit}",
             retryable=False,
         )
 
@@ -105,6 +115,21 @@ class ClaudeCodeToolOutputBudgetError(ClaudeCodeError, RuntimePolicyBlockedError
             operation="Read",
             reason=f"tool output exceeded {limit} chars",
             retryable=False,
+        )
+
+
+class ClaudeCodeInvalidDecisionError(ClaudeCodeError, RuntimePolicyBlockedError):
+    """The model returned structured output that violated the decision contract."""
+
+    def __init__(self, detail: str) -> None:
+        # 契约问题可以靠一次明确纠正修好，因此可重试；不丢失已核对证据。
+        RuntimePolicyBlockedError.__init__(
+            self,
+            "ACE 拒绝了本轮模型决策：输出不符合约定结构，已保存进展。",
+            policy="invalid_decision",
+            operation="decision",
+            reason=detail,
+            retryable=True,
         )
 
 
@@ -258,7 +283,7 @@ class ClaudeCodeRuntime:
             turn.session_id,
             run_id,
             turn.mode.value,
-            self.settings.claude_model,
+            turn.model_override or self.settings.claude_model,
             bool(turn.runtime_session_id),
             command[0],
             turn.workspace,
@@ -270,7 +295,7 @@ class ClaudeCodeRuntime:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env={**os.environ, **turn.environment},
+                env=_turn_environment(turn),
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -344,7 +369,7 @@ class ClaudeCodeRuntime:
         stdout_done = False
         result_envelope: dict[str, Any] | None = None
         tool_context: dict[str, tuple[str, dict[str, Any]]] = {}
-        model_calls = 0
+        model_calls = turn.model_call_offset
         tool_output_chars = 0
         workspace_roots = tuple(turn.workspace_roots or [turn.workspace])
         root_projects = dict(turn.root_projects or {})
@@ -431,7 +456,11 @@ class ClaudeCodeRuntime:
                         self._terminate_process(process)
                         raise ClaudeCodeModelCallBudgetError(limit)
                 if envelope.get("type") == "user":
-                    tool_output_chars += _tool_result_chars(envelope)
+                    tool_output_chars += _tool_result_chars(
+                        envelope,
+                        tool_context,
+                        exempt_read=turn.mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY},
+                    )
                     limit = self.settings.agent_max_tool_output_chars_per_run
                     if tool_output_chars > limit:
                         event_sink(
@@ -517,10 +546,12 @@ class ClaudeCodeRuntime:
                             )
                         )
                         logger.warning(
-                            "command_policy_blocked session_id=%s run_id=%s reason=%s",
+                            "command_policy_blocked session_id=%s run_id=%s reason=%s "
+                            "command=%s",
                             turn.session_id,
                             run_id,
                             blocked_command.reason,
+                            _log_safe_detail(blocked_command.command[:200], limit=200),
                         )
                         self._terminate_process(process)
                         raise ClaudeCodeCommandPolicyError(blocked_command)
@@ -532,6 +563,16 @@ class ClaudeCodeRuntime:
                         root_projects=root_projects,
                         tool_context=tool_context, attachment_paths=turn.attachment_paths,
                     ):
+                        if turn.vision_only and activity.kind == RuntimeEventKind.TOOL_STARTED:
+                            # CLI 已限制目录及工具。再核对事件归属，绝不采纳其他来源的图证。
+                            if activity.tool_name != "StructuredOutput" and not (
+                                activity.tool_name == "Read" and activity.data.get("image_number")
+                            ):
+                                raise RuntimePolicyBlockedError(
+                                    "识图调用超出本次图片范围，已停止并放弃该结果。",
+                                    policy="vision_only", operation=activity.tool_name or "unknown",
+                                    reason="unexpected vision tool or file",
+                                )
                         if (activity.kind == RuntimeEventKind.TOOL_STARTED
                                 and (activity.tool_name or "").casefold() in {"glob", "grep"}):
                             activity.data.update(search_guard.progress_data())
@@ -543,6 +584,8 @@ class ClaudeCodeRuntime:
             interrupted = self._was_interrupted(run_id)
             if interrupted:
                 raise RuntimeInterruptedError("Claude Code run was interrupted by the host.")
+            if result_envelope:
+                self._check_budget_result(turn, result_envelope)
             if returncode != 0:
                 detail = _redact("".join(stderr_chunks).strip())
                 raise ClaudeCodeError(detail or "Claude Code returned a non-zero exit code.")
@@ -567,6 +610,19 @@ class ClaudeCodeRuntime:
                 tool_output_chars,
             )
             return result
+        except Exception as exc:
+            logger.warning(
+                "observed_turn_failed session_id=%s run_id=%s cause=%s type=%s "
+                "policy=%s elapsed_ms=%d stderr_tail=%s",
+                turn.session_id,
+                run_id,
+                _failure_cause(exc, result_envelope, self._was_interrupted(run_id)),
+                type(exc).__name__,
+                getattr(exc, "policy", "-"),
+                _elapsed_ms(started_at),
+                _log_safe_detail(_redact("".join(stderr_chunks)[-400:]), limit=400),
+            )
+            raise
         finally:
             logger.info(
                 "runtime_timing session_id=%s run_id=%s status=%s metrics=%s",
@@ -616,7 +672,7 @@ class ClaudeCodeRuntime:
             "turn_started session_id=%s mode=%s model=%s resumed=%s command=%s workspace=%s",
             turn.session_id,
             turn.mode.value,
-            self.settings.claude_model,
+            turn.model_override or self.settings.claude_model,
             bool(turn.runtime_session_id),
             command[0],
             turn.workspace,
@@ -632,7 +688,7 @@ class ClaudeCodeRuntime:
                 errors="replace",
                 timeout=self.settings.claude_timeout_seconds,
                 check=False,
-                env={**os.environ, **turn.environment},
+                env=_turn_environment(turn),
                 **hidden_window_options(),
             )
         except FileNotFoundError as exc:
@@ -670,6 +726,11 @@ class ClaudeCodeRuntime:
             ) from exc
 
         if completed.returncode != 0:
+            if completed.stdout and completed.stdout.lstrip().startswith("{"):
+                try:
+                    self._check_budget_result(turn, json.loads(completed.stdout))
+                except json.JSONDecodeError:
+                    pass
             detail = _redact((completed.stderr or completed.stdout).strip())
             logger.error(
                 "turn_failed session_id=%s reason=nonzero_exit returncode=%d elapsed_ms=%d "
@@ -693,6 +754,7 @@ class ClaudeCodeRuntime:
                 "Claude Code did not return a valid JSON result envelope."
             ) from exc
 
+        self._check_budget_result(turn, envelope)
         if envelope.get("is_error") is True or envelope.get("subtype") not in {
             None,
             "success",
@@ -767,6 +829,18 @@ class ClaudeCodeRuntime:
             usage=usage,
         )
 
+    def _check_budget_result(self, turn: RuntimeTurn, envelope: dict[str, Any]) -> None:
+        """CLI 触达预算时有时直接返回错误终态，沿用主流程的暂停恢复入口。"""
+        subtype = envelope.get("subtype")
+        limit = self.settings.agent_max_model_calls_per_run
+        if subtype == "error_max_budget_usd":
+            raise ClaudeCodeModelCallBudgetError(limit, cost=True)
+        if subtype == "error_max_turns" or (
+            (turn.vision_only or turn.model_call_offset)
+            and (_optional_int(envelope.get("num_turns")) or 0) + turn.model_call_offset > limit
+        ):
+            raise ClaudeCodeModelCallBudgetError(limit)
+
     def build_command(
         self,
         turn: RuntimeTurn,
@@ -778,6 +852,13 @@ class ClaudeCodeRuntime:
         prompt_path = Path(system_prompt_file)
         if not prompt_path.is_file():
             raise ValueError(f"System prompt file does not exist: {prompt_path}")
+        limit = self.settings.agent_max_model_calls_per_run
+        if turn.model_call_offset >= limit:
+            raise ClaudeCodeModelCallBudgetError(limit)
+        budget = self.settings.max_budget_usd
+        if budget is not None and turn.cost_offset_usd >= budget:
+            raise ClaudeCodeModelCallBudgetError(limit, cost=True)
+        allowed_tools = _vision_read_rules(turn) if turn.vision_only else turn.allowed_tools
         contract = response_model.model_json_schema()
         # 新模型调用必须返回小结，持久化模型仍允许读取没有该字段的历史任务。
         summary = contract.get("properties", {}).get("call_summary", {})
@@ -801,14 +882,16 @@ class ClaudeCodeRuntime:
             "--input-format",
             "text",
             "--model",
-            self.settings.claude_model,
+            turn.model_override or self.settings.claude_model,
             "--permission-mode",
-            turn.permission_mode,
+            "dontAsk" if turn.vision_only else turn.permission_mode,
             "--tools",
-            ",".join(turn.tools),
+            "Read" if turn.vision_only else ",".join(turn.tools),
         ]
-        if turn.allowed_tools:
-            command.extend(["--allowedTools", *turn.allowed_tools])
+        if turn.vision_only:
+            command.extend(["--restricted", "--no-session-persistence"])
+        if allowed_tools:
+            command.extend(["--allowedTools", *allowed_tools])
         command.extend(
             [
                 "--append-system-prompt-file",
@@ -826,8 +909,10 @@ class ClaudeCodeRuntime:
         ]
         for directory in dict.fromkeys(read_directories):
             command.extend(["--add-dir", directory])
-        if self.settings.max_budget_usd is not None:
-            command.extend(["--max-budget-usd", str(self.settings.max_budget_usd)])
+        if turn.vision_only or turn.model_call_offset:
+            command.extend(["--max-turns", str(limit - turn.model_call_offset)])
+        if budget is not None:
+            command.extend(["--max-budget-usd", str(budget - turn.cost_offset_usd)])
         if turn.runtime_session_id:
             command.extend(["--resume", turn.runtime_session_id])
         else:
@@ -959,6 +1044,34 @@ class ClaudeCodeRuntime:
             process.wait(timeout=3)
 
 
+def _turn_environment(turn: RuntimeTurn) -> dict[str, str]:
+    """模型选择只影响当前子进程，保留调用方配置的服务地址与凭据。"""
+    env = {**os.environ, **turn.environment}
+    if turn.model_override:
+        env["ANTHROPIC_MODEL"] = turn.model_override
+    if turn.vision_only:
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    return env
+
+
+def _vision_read_rules(turn: RuntimeTurn) -> list[str]:
+    """读权限仅适用于专用空白会话，工作区内不得混入其他文件或目录。"""
+    root = Path(turn.workspace).resolve(strict=True)
+    if (turn.mode != AgentMode.INSPECT or turn.history or turn.runtime_session_id
+            or turn.additional_dirs or turn.capability_dir or turn.root_projects
+            or any(Path(item).resolve() != root for item in turn.workspace_roots)):
+        raise ClaudeCodeError("识图必须使用独立会话和仅包含本次图片的临时目录。")
+    images = [Path(path) for path in turn.attachment_paths]
+    if not images or any(
+        not image.is_absolute() or image.parent != root or image.is_symlink()
+        or not image.is_file() or image.suffix.casefold() not in SUPPORTED_IMAGE_SUFFIXES
+        or not re.fullmatch(r"[a-zA-Z0-9_.-]+", image.name)
+        for image in images
+    ) or set(root.iterdir()) != set(images):
+        raise ClaudeCodeError("识图临时目录与本次授权图片不一致。")
+    return [f"Read(./{image.name})" for image in images]
+
+
 def _runtime_result_from_envelope(envelope: dict[str, Any]) -> RuntimeResult:
     result = _structured_result_from_envelope(envelope, AgentDecision)
     return RuntimeResult(
@@ -987,8 +1100,14 @@ def _structured_result_from_envelope(
     try:
         output = response_model.model_validate(structured)
     except ValidationError as exc:
-        label = "agent decision" if response_model is AgentDecision else "structured decision"
-        raise ClaudeCodeError(f"Claude Code returned an invalid {label}: {exc}") from exc
+        # 结构契约问题可依靠一次明确纠正修好；按可重试的错误上抛，避免整轮调查作废。
+        logger.warning(
+            "invalid_decision session_id=%s errors=%d detail=%s",
+            envelope.get("session_id"),
+            len(exc.errors()),
+            _log_safe_detail(str(exc), limit=400),
+        )
+        raise ClaudeCodeInvalidDecisionError(str(exc)) from exc
     runtime_session_id = envelope.get("session_id")
     if not isinstance(runtime_session_id, str) or not runtime_session_id:
         raise ClaudeCodeError("Claude Code result did not include a resumable session id.")
@@ -1115,8 +1234,17 @@ def _stream_activities(
     return activities
 
 
-def _tool_result_chars(envelope: dict[str, Any]) -> int:
-    """Count text returned to the model so the host can bound cumulative context growth."""
+def _tool_result_chars(
+    envelope: dict[str, Any],
+    tool_context: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    *,
+    exempt_read: bool = False,
+) -> int:
+    """Count text returned to the model so the host can bound cumulative context growth.
+
+    In write/verify modes, Read results are exempted: the agent must inspect target files
+    before editing, so blocking on Read output defeats the write turn.
+    """
 
     message = envelope.get("message")
     content = message.get("content") if isinstance(message, dict) else None
@@ -1126,6 +1254,11 @@ def _tool_result_chars(envelope: dict[str, Any]) -> int:
     for block in content:
         if not isinstance(block, dict) or block.get("type") != "tool_result":
             continue
+        if exempt_read and tool_context is not None:
+            tool_use_id = str(block.get("tool_use_id") or "") or None
+            tool_name = tool_context.get(tool_use_id or "", ("unknown", {}))[0]
+            if tool_name.casefold() == "read":
+                continue
         value = block.get("content")
         if isinstance(value, str):
             total += len(value)
@@ -1196,8 +1329,7 @@ def _safe_tool_data(
                 roots=workspace_roots, limit=800,
             )
         }
-        # 归属命令实际引用的项目（脚本/路径），而不是启动工作目录；跨项目验证时
-        # 命令可能在主目录运行、验证目标却在次项目。
+        # 用原始命令识别验证目标。命令摘要会截断并隐藏路径，不能作为归属依据。
         project_id = _bash_command_project(
             str(raw_input.get("command") or ""), workspace, root_projects,
         )
@@ -1260,46 +1392,6 @@ def _safe_path_hint(
     return candidate.as_posix(), root_projects.get(primary)
 
 
-def _bash_command_project(
-    command: str,
-    workspace: str,
-    root_projects: dict[str, str] | None,
-) -> str | None:
-    """从 bash 命令推断验证目标项目；无法确定时回退启动工作目录的主项目。"""
-    primary = str(Path(workspace).resolve())
-    if not root_projects:
-        return None
-    roots = [(str(Path(root).resolve()), project_id)
-             for root, project_id in root_projects.items()]
-    matched: str | None = None
-    matched_len = -1
-    for token in re.findall(r"[^\s]+", command):
-        candidate = token.strip("\"'")
-        if not candidate or candidate.startswith("-"):
-            continue
-        path = Path(candidate)
-        if not path.suffix and "/" not in candidate and "\\" not in candidate:
-            continue
-        try:
-            resolved = (
-                path.resolve() if path.is_absolute()
-                else (Path(workspace) / path).resolve()
-            )
-        except (OSError, ValueError):
-            continue
-        for root, project_id in roots:
-            try:
-                if resolved.is_relative_to(root) and len(Path(root).parts) > matched_len:
-                    matched, matched_len = project_id, len(Path(root).parts)
-            except (OSError, ValueError):
-                continue
-    if matched is not None:
-        return matched
-    return next(
-        (project_id for root, project_id in roots if root == primary), None,
-    )
-
-
 def _safe_runtime_text(
     value: str,
     workspace: str,
@@ -1352,6 +1444,24 @@ def _validate_command_line_length(command: list[str], command_chars: int | None 
         "Claude Code 启动参数仍超过 Windows 命令行长度限制。"
         "请减少挂载目录或升级 Runtime 传输配置。"
     )
+
+
+def _failure_cause(
+    exc: BaseException,
+    result_envelope: dict[str, Any] | None,
+    interrupted: bool,
+) -> str:
+    """归类一次运行失败，供日志快速区分宿主中断、超时、策略拦截与进程异常。"""
+
+    if isinstance(exc, RuntimeInterruptedError) or interrupted:
+        return "host_interrupt"
+    if isinstance(exc, RuntimeTurnTimeoutError):
+        return "timeout"
+    if isinstance(exc, RuntimePolicyBlockedError):
+        return f"policy_blocked:{exc.policy}"
+    if result_envelope is None:
+        return "no_result_envelope"
+    return "process_error"
 
 
 def _elapsed_ms(started_at: float) -> int:
