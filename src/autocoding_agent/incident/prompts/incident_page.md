@@ -17,12 +17,8 @@ and compare the controls and events. A matching source path can resolve a missin
 ## 3. Resolve and verify the page with project-specific evidence
 
 For a supplied plausible source path, verify the title, form, route and controls directly. Otherwise
-use the selected project's navigation rules. Use an available host catalog first. If a catalog is
-configured and available, request it separately with page_lookup, menu_catalog and the right source.
-Omit SQL and parameters. The host paginates the catalog. Compare all candidates, including aliases
-and differing code names. An incomplete catalog cannot establish absence. Refresh stale mappings.
-When a project has only a legacy mapping and the source is available, use a parameterized exact or
-prefix lookup, then one distinguishing fuzzy lookup of at most 20 candidates. Never guess a schema.
+use the selected project's navigation rules. Compare the candidates, including aliases and
+differing code names. Incomplete mappings cannot establish absence.
 
 Read the candidate source and match the product, function and event before confirming it. If the
 evidence still fits several pages, ask the user to confirm which business action occurred.

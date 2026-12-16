@@ -170,6 +170,57 @@ def test_entry_bookkeeping_repairs_or_pauses_without_asking_for_user_intent(
         assert any(e.data.get("policy") == "investigation_entry" for e in saved.events)
 
 
+def test_missing_new_entry_source_repairs_once_then_pauses_without_user_question(tmp_path):
+    from test_agent_flows import _app, _approval
+
+    from autocoding_agent.core.models import AgentStatus, ApprovalScope
+    from autocoding_agent.model.investigation.entry import InvestigationEntry
+
+    missing = _approval(ApprovalScope.MODIFY)
+    missing.entry = InvestigationEntry(
+        kind="page", state="confirmed",
+        label="工单层别与线体绑定（新增 WinForms 功能界面）",
+        source_paths=["qtmes/MESClient/CKClient/NewForm.cs"],
+        reason="新增窗体功能界面。",
+    )
+    runtime = ScriptedRuntime(missing.model_copy(deep=True), missing.model_copy(deep=True))
+    app = _app(tmp_path / "state", runtime)
+    result = app.start(tmp_path, "新增工单层别与线体绑定功能界面")
+    assert len(runtime.turns) == 2
+    assert result.task_state == TaskState.PAUSED
+    assert result.status == AgentStatus.FAILED
+    assert "源码路径不存在" in result.message
+    assert "无需重复说明需求" in result.message
+    assert app.get_session(result.session_id).investigation_entry.conflicts
+
+
+def test_unverified_entry_returns_to_model_instead_of_host_confirmation_question(tmp_path):
+    from test_agent_flows import _app, _approval
+
+    from autocoding_agent.core.models import AgentDecision, AgentStatus, ApprovalScope
+    from autocoding_agent.model.investigation.entry import InvestigationEntry
+
+    candidate = _approval(ApprovalScope.MODIFY)
+    candidate.entry = InvestigationEntry(
+        kind="page", state="candidate",
+        label="工单层别与线体绑定（新增 WinForms 功能界面）",
+        source_paths=["qtmes/MESClient/CKClient/NewForm.cs"],
+        reason="新增窗体功能界面。",
+    )
+    ask = AgentDecision(
+        status=AgentStatus.NEEDS_INPUT,
+        message="新增界面应挂在哪个既有页面下？",
+        entry=candidate.entry,
+    )
+    runtime = ScriptedRuntime(candidate.model_copy(deep=True), ask)
+    app = _app(tmp_path / "state", runtime)
+    result = app.start(tmp_path, "新增工单层别与线体绑定功能界面")
+    assert len(runtime.turns) == 2
+    assert "Host verification gaps" in runtime.turns[1].user_message
+    assert result.status == AgentStatus.NEEDS_INPUT
+    assert result.message == ask.message
+
+
 def test_incident_question_is_visible_in_conversation_and_gaps_are_not_hidden():
     from autocoding_agent.core.workflow import WorkflowAssessment
     from autocoding_agent.incident.engine import format_incident_summary
@@ -523,9 +574,15 @@ def test_remediation_handoff_carries_candidate_and_requires_fresh_inspection(
 ):
     from test_agent_flows import _app, _approval, _diagnosed_incident
 
-    from autocoding_agent.core.models import ApprovalScope
+    from autocoding_agent.core.models import AgentDecision, AgentStatus, ApprovalScope
 
-    runtime = ScriptedRuntime(_approval(ApprovalScope.MODIFY))
+    runtime = ScriptedRuntime(
+        _approval(ApprovalScope.MODIFY),
+        AgentDecision(
+            status=AgentStatus.NEEDS_INPUT,
+            message="需要重新核对入口源码，请确认是否为 POST /orders。",
+        ),
+    )
     app = _app(tmp_path / "state", runtime)
     app._engine.source_incident_current = lambda session: True
     incident = _diagnosed_incident(tmp_path)
@@ -536,6 +593,7 @@ def test_remediation_handoff_carries_candidate_and_requires_fresh_inspection(
     assert saved.investigation_entry.state == "candidate"
     assert saved.pending_approval is None
     assert "POST /orders" in runtime.turns[0].user_message
+    assert "Host verification gaps" in runtime.turns[1].user_message
 
 
 def test_legacy_page_conflict_cannot_be_hidden_by_confirmed_entry(tmp_path):

@@ -141,11 +141,15 @@ def test_budget_summary_cannot_switch_to_the_live_database_tool(catalog, tmp_pat
     app.start(tmp_path, "核对保存入口", project="project-a")
     assert len(calls) == 1
     assert "Bash(ace-db:*)" in runtime.turns[0].allowed_tools
+    assert "<database_context>" in runtime.turns[0].system_prompt
     summary = runtime.turns[-1]
     assert "budget exhausted" in summary.system_prompt
     assert "Bash(ace-db:*)" not in summary.allowed_tools
     assert "ACE_DB_BINDING" not in summary.environment
     assert "ace-db sources" not in summary.system_prompt
+    assert "<database_context>" not in summary.system_prompt
+    assert "menu_catalog" not in summary.system_prompt
+    assert '"reference":"lookup"' in summary.system_prompt
 
 
 def test_defaults_and_explicit_sources_are_routed_with_provenance(catalog):

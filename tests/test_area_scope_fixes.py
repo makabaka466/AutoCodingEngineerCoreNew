@@ -215,6 +215,27 @@ def test_query_evidence_cannot_be_claimed_by_another_project(tmp_path):
     assert assessment.evidence[0].project_id == "ace-two"
 
 
+def test_query_reference_requires_unambiguous_project_and_source_across_turns(tmp_path):
+    session = AgentSession(workspace=str(tmp_path), goal="对照两库订单状态")
+    first = _query_event("ace-one", "ds-one")
+    session.events = [first, _query_event("ace-two", "ds-two")]
+    decision = SimpleNamespace(
+        status=SimpleNamespace(value="needs_input"),
+        assessment=WorkflowAssessment(
+            phase=ProgressPhase.DIAGNOSING_CAUSE, reason="核对",
+            evidence=[WorkflowEvidence(kind="query", reference="order_state")],
+        ),
+    )
+    assert not bind_assessment(session, decision, mode="inspect").evidence[0].verified
+    decision.assessment.evidence[0].project_id = "ace-one"
+    assert bind_assessment(session, decision, mode="inspect").evidence[0].event_id == first.id
+    session.events.append(_query_event("ace-one", "ds-three"))
+    ambiguous = bind_assessment(session, decision, mode="inspect").evidence[0]
+    assert not ambiguous.verified and ambiguous.event_id is None
+    checked = bind_assessment(session, decision, mode="inspect", business_source="ds-one")
+    assert checked.evidence[0].event_id == first.id
+
+
 def test_code_evidence_resolves_same_name_by_declared_project(tmp_path):
     first, second = tmp_path / "one", tmp_path / "two"
     for root in (first, second):

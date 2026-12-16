@@ -64,7 +64,6 @@ from autocoding_agent.model.incident.session import IncidentSession
 from autocoding_agent.model.investigation.assessment import (
     RESULT_LABELS,
     ResultKind,
-    WorkflowAssessment,
 )
 from autocoding_agent.model.investigation.entry import InvestigationEntry
 from autocoding_agent.model.runtime.activity import RunStatus, RuntimeRunRecord
@@ -98,7 +97,6 @@ from autocoding_agent.services.database.task_access import TaskDatabaseAccess
 from autocoding_agent.services.development.decisions import (
     PolicyViolation,
     assess_decision,
-    bind_answered_entry,
     close_query_budget,
     normalize_decision,
     validate_decision,
@@ -109,7 +107,6 @@ from autocoding_agent.services.development.progress import evidence_progress
 from autocoding_agent.services.development.prompting import (
     build_phase_prompt,
     clarification_reply,
-    entry_confirmation_message,
 )
 from autocoding_agent.services.development.queries import DevelopmentQueries
 from autocoding_agent.services.investigation.assessment import (
@@ -942,13 +939,9 @@ class AgentEngine:
                 unread, attachments = unread_materials(session, attachments)
                 if unread:
                     user_message += "\n已保存、待调查的用户材料：\n" + unread
-        answered_entry = None
-        ambiguous_questions = []
         runtime_message = user_message
         if command.type == AgentCommandType.SUBMIT_USER_INPUT:
-            runtime_message, answered_entry, ambiguous_questions = clarification_reply(
-                session, user_message, has_attachments=bool(attachments),
-            )
+            runtime_message = clarification_reply(session, user_message)
         vision = VisionInvestigation(
             session, self.runtime, self.runtime_lifecycle, command.id, progress_sink,
         )
@@ -1417,56 +1410,38 @@ class AgentEngine:
                 session.task_analysis = decision.assessment.analysis.model_copy(deep=True)
             if budget_closure_requested:
                 decision = close_query_budget(decision)
-            if ambiguous_questions and decision.status == AgentStatus.APPROVAL_REQUIRED:
-                decision = AgentDecision(
-                    status=AgentStatus.NEEDS_INPUT,
-                    message="上一条有多个待确认问题，请分别说明，或明确回复全部同意。",
-                    assessment=WorkflowAssessment(
-                        phase=ProgressPhase.WAITING_INPUT, reason="简短肯定答复未区分多个问题。",
-                        user_questions=ambiguous_questions,
-                    ),
-                )
-            if answered_entry is not None:
-                entry_issue = bind_answered_entry(decision, answered_entry)
-                if entry_issue:
-                    return self._pause_at_boundary(session, command, message=entry_issue)
-            claimed_entry = decision.entry is not None and decision.entry.state == "confirmed"
             if decision.entry is not None:
                 decision.entry = accept_entry(session, decision.entry)
             if (mode == AgentMode.INSPECT and session.investigation_entry is not None
                     and session.investigation_entry.state != "confirmed"
                     and decision.status == AgentStatus.APPROVAL_REQUIRED):
                 checked = session.investigation_entry
-                if claimed_entry and checked.kind != "unknown" and not checked.conflicts:
-                    # 内部证据缺口由模型补查一次；不丢给用户，也不能自动放行审批。
-                    session.runtime_session_id = result.runtime_session_id
-                    session.last_usage = merge_usage(session.last_usage, result.usage)
-                    if entry_repair_used:
-                        return self._pause_at_boundary(session, command, message=(
-                            "当前阻塞：ACE 尚未完成入口证据核验，修改方案暂未进入审批。\n"
-                            + "\n".join(entry_verification_gaps(checked))
-                            + "\n无需重复说明需求。可点击继续任务，让 ACE 核对这些记录。"
-                        ))
-                    entry_repair_used = True
-                    pending_message = entry_repair_prompt(checked)
-                    session.events.append(AgentEvent(
-                        type=EventType.POLICY_REPAIR_REQUESTED,
-                        message="正在补齐入口证据关联，尚未执行修改。",
-                        command_id=command.id, correlation_id=run.id,
-                        data={"policy": "investigation_entry", "repair_round": 1,
-                              "missing": entry_verification_gaps(checked)},
+                # 入口未核验是宿主内部证据缺口：交回模型补读已有源码、改选既有目标，
+                # 或由模型自行向用户提问；宿主不代模型生成入口确认问题。
+                session.runtime_session_id = result.runtime_session_id
+                session.last_usage = merge_usage(session.last_usage, result.usage)
+                if entry_repair_used:
+                    return self._pause_at_boundary(session, command, message=(
+                        "当前阻塞：ACE 尚未完成入口证据核验，修改方案暂未进入审批。\n"
+                        + "\n".join(entry_verification_gaps(checked))
+                        + "\n无需重复说明需求。可点击继续任务，让 ACE 核对这些记录。"
                     ))
-                    emit_progress(progress_sink, ProgressEvent.for_phase(
-                        ProgressWorkflow.DEVELOPMENT, ProgressPhase.VERIFYING_PAGE,
-                        task_id=session.id,
-                        detail="正在核对已有读取记录和缺失证据，无需重复说明需求。",
-                    ))
-                    self.sessions.save(session)
-                    continue
-                decision = AgentDecision(
-                    status=AgentStatus.NEEDS_INPUT, entry=session.investigation_entry,
-                    message=entry_confirmation_message(checked),
-                )
+                entry_repair_used = True
+                pending_message = entry_repair_prompt(checked)
+                session.events.append(AgentEvent(
+                    type=EventType.POLICY_REPAIR_REQUESTED,
+                    message="正在补齐入口证据关联，尚未执行修改。",
+                    command_id=command.id, correlation_id=run.id,
+                    data={"policy": "investigation_entry", "repair_round": 1,
+                          "missing": entry_verification_gaps(checked)},
+                ))
+                emit_progress(progress_sink, ProgressEvent.for_phase(
+                    ProgressWorkflow.DEVELOPMENT, ProgressPhase.VERIFYING_PAGE,
+                    task_id=session.id,
+                    detail="正在核对已有读取记录和缺失证据，无需重复说明需求。",
+                ))
+                self.sessions.save(session)
+                continue
             assess_decision(session, decision, mode, self.database_access, progress_sink)
             # 上一次确认不能代替本轮新出现的业务选择，也不把已答复的旧问题再次发给用户。
             analysis = decision.assessment.analysis if decision.assessment else None

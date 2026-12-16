@@ -67,14 +67,15 @@ def load_incident_workflow_rules(
     elif profile == "diagnosis":
         page_rules = """## Previously checked page identity
 Reuse the verified entry and matched_evidence while investigating cause. Record identity conflicts
-in unresolved_conflicts. For a changed, denied or ambiguous target, recheck it using source or
-available page_lookup (at most 20 rows for partial mapping queries)."""
+in unresolved_conflicts. For a changed, denied or ambiguous target, recheck the source."""
+        if database_available:
+            page_rules += " Use page_lookup if needed (at most 20 rows for partial mappings)."
     elif profile == "unresolved":
         page_rules = """Only if a page is relevant: Before inspecting any screenshot, check for a
 credible page title or page path. Return numbered screenshot_clues with roles. Red
   text is a common clue but not a rule.
 Read text first; when an image lacks a title, use credible conversational identity
-and compare source controls. For legacy mappings check at most 20 candidates. If still ambiguous,
+and compare source controls. For legacy mappings compare at most 20 candidates. If still ambiguous,
 ask the user to confirm which operation occurred."""
     else:
         page_rules = _rules("page")
@@ -134,6 +135,10 @@ def investigation_prompt(
         ENTRY_RULES if database_available and prompt_profile == "unresolved"
         else ENTRY_CORE_RULES
     )
+    database_note = (
+        f"\n\n<database_context>\n{database_context}\n</database_context>"
+        if database_available and database_context else ""
+    )
 
     return f"""{workflow_rules}
 
@@ -145,12 +150,7 @@ def investigation_prompt(
 
 {capability_note}
 
-{BOUNDED_SEARCH_RULES}
-
-Database access context:
-<database_context>
-{database_context}
-</database_context>
+{BOUNDED_SEARCH_RULES}{database_note}
 
 {hermes_catalog}
 {retrieved_note}

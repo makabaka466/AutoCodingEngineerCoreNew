@@ -6,7 +6,6 @@ from autocoding_agent.model.approval.proposal import ApprovalRequest, ApprovalSc
 from autocoding_agent.model.development.decision import AgentDecision, AgentStatus
 from autocoding_agent.model.development.session import AgentSession
 from autocoding_agent.model.investigation.assessment import ResultKind, WorkflowAssessment
-from autocoding_agent.model.investigation.entry import InvestigationEntry
 from autocoding_agent.model.runtime.turn import AgentMode
 from autocoding_agent.model.task.event import AgentEvent, EventType
 from autocoding_agent.model.task.progress import ProgressEvent, ProgressPhase, ProgressWorkflow
@@ -24,40 +23,6 @@ from autocoding_agent.services.task.progress import ProgressSink, emit_progress
 
 class PolicyViolation(RuntimeError):
     pass
-
-
-def bind_answered_entry(decision: AgentDecision, asked: InvestigationEntry) -> str | None:
-    """只把明确的入口答复绑定到本次待审方案，后续仍须用真实读取记录核验。"""
-    if decision.status != AgentStatus.APPROVAL_REQUIRED:
-        return None
-    current = decision.entry or asked
-    same_identity = (
-        current.kind == asked.kind and current.label == asked.label
-        and set(current.source_paths) == set(asked.source_paths)
-        and current.data_source == asked.data_source and current.data_object == asked.data_object
-    )
-    if not same_identity:
-        if current.state == "confirmed":
-            decision.entry = current.model_copy(update={
-                "state": "candidate", "conflicts": [*current.conflicts[:5],
-                    f"本轮用户确认的入口为“{asked.label}”，需核对方案为何更换目标。"],
-            })
-        return None
-    if current.conflicts or current.state == "excluded":
-        return None
-    # 不允许模型通过漏报原来的 Designer/路由等引用绕过文件指纹核对。
-    references = {}
-    for ref in [*asked.evidence, *current.evidence]:
-        key = ref.source_path.replace("\\", "/").casefold() if ref.kind == "code" else ref.reference
-        references[ref.kind, key] = ref
-    if len(references) > 12:
-        return ("两轮入口依据合计超过 12 项，当前无法完整核对。"
-                "请继续只读调查，重新整理能直接定位入口的依据后再提交方案。")
-    decision.entry = current.model_copy(update={
-        "state": "confirmed", "evidence": list(references.values()),
-        "reason": f"用户已在入口确认问题中明确选择“{asked.label}”。",
-    })
-    return None
 
 
 def normalize_decision(

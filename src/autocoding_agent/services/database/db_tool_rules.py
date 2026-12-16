@@ -32,7 +32,7 @@ def investigation_tool_rules(
     """工具可用、仅可提交查询计划、无数据源三种情况互斥。额度耗尽不能换通道重试。"""
     rules = "\n## Investigation tools\n" + read_only_command_rules(allowed_tools)
     if not database_available:
-        return rules + "No database available. Use other evidence and state unresolved gaps.\n"
+        return rules + "No database tools this turn. Use other evidence and state gaps.\n"
 
     entry = getattr(session, "investigation_entry", None)
     page_possible = not entry or entry.kind in {"page", "unknown"} or entry.state == "excluded"
@@ -47,12 +47,16 @@ def investigation_tool_rules(
         rules += "Use query_required for related reads in one batch (up to five queries).\n"
 
     if page_possible:
-        rules += "Request menu_catalog separately. "
+        rules += """Only for unresolved pages without a plausible source path, use the configured
+catalog first. Request menu_catalog separately without SQL or parameters. Refresh only if stale.
+For legacy mappings only, try exact or prefix matches, then one fuzzy lookup (max 20 candidates).
+"""
     if incident:
         stage = "page_lookup or business_data" if page_possible else "business_data"
         rules += f"For query_required use {stage}. "
     return rules + """SQL Server procedure_definition reads metadata only.
-Use unique names. Cite project and query name in assessment.evidence, preserve the datasource.
+Use unique query names across projects and sources. In assessment.evidence cite project_id and
+the query name as reference. The host binds the source from the execution record.
 Only bounded SELECT/WITH, explicit nonsecret columns, :name binds, no comments or semicolons.
 Start with max_rows=20 if size is unknown. Do not repeat completed reads or bypass limits.
 Never ask the user to run SQL. Never print SQL as an instruction to the user.

@@ -1,5 +1,9 @@
 # Present a change proposal before implementation
 
+For a new page or feature with no existing entry, use a code/api entry for the existing parent
+form, route registration or business module to extend, or explain the gap. Put new files in the
+proposal, never in entry.source_paths.
+
 Once requirements and target are clear and relevant code has been read, return
 `approval_required` with scope `modify`. Keep the message short. In `approval.proposal` include:
 

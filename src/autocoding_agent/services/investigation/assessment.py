@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +94,19 @@ def cycle_events(session: Any) -> list[Any]:
     return session.events[start:]
 
 
+def _query_rows(event: AgentEvent) -> Iterator[tuple[str, str | None, str | None, dict]]:
+    """证据目录和核验共用成功回执。菜单只用于导航，数据源以执行回执为准。"""
+    if event.type != EventType.DATABASE_QUERIES_EXECUTED or event.actor != "host":
+        return
+    for row in reversed(event.data.get("queries", [])):
+        name = row.get("query_name") or row.get("name")
+        if (not name or row.get("catalog_info") is not None
+                or row.get("status", "succeeded") != "succeeded"):
+            continue
+        source = (row.get("source") or {}).get("datasource_id") or row.get("datasource_id")
+        yield name, row.get("project_id"), source, row
+
+
 def bind_assessment(session: Any, decision: Any, *, mode: str,
                     business_source: str | None = None) -> WorkflowAssessment:
     """核对证据出处并保守规范化完成等级，语义充分性仍由模型判断。"""
@@ -137,6 +150,16 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
                     kind="validation", reference=ref, project_id=event.data.get("project_id"),
                 ))
                 cited.add(ref)
+    queries = {}
+    if any(item.kind == "query" for item in assessment.evidence):
+        for event in events:
+            for name, project, source, _ in _query_rows(event):
+                if business_source is not None and (
+                    event.data.get("query_stage") not in {None, "business_data"}
+                    or source != business_source
+                ):
+                    continue
+                queries.setdefault(name, []).append((event, project, source))
     for item in assessment.evidence:
         item.event_id, item.verified = None, False
         located = None
@@ -151,86 +174,63 @@ def bind_assessment(session: Any, decision: Any, *, mode: str,
                     located = scope.locate(reference)
                 except AmbiguousProjectPath:
                     located = None
-            if located is not None:
-                model_project = located.entry.project_id
-        eligible = checks if item.kind == "validation" else events
-        for event in reversed(eligible):
-            data = event.data
-            if item.kind == "query":
-                matches: list[dict] = []
-                for row in data.get("queries", []):
-                    if (row.get("query_name", row.get("name")) != item.reference
-                            or row.get("status", "succeeded") != "succeeded"
-                            # 菜单目录只提供导航线索；新获取或缓存命中都不是业务根因证据。
-                            or row.get("catalog_info") is not None):
-                        continue
-                    if business_source is not None and (
-                        data.get("query_stage") not in {None, "business_data"}
-                        or ((row.get("source") or {}).get("datasource_id")
-                            or row.get("datasource_id")) != business_source
-                    ):
-                        continue
-                    row_project = row.get("project_id")
-                    if model_project and row_project and row_project != model_project:
-                        continue
-                    if model_project and not row_project and len(scope.entries) > 1:
-                        continue
-                    matches.append(row)
-                projects = {row.get("project_id") for row in matches}
-                matched = (
-                    event.type.value == "database_queries_executed"
-                    and event.actor == "host"
-                    and len(matches) == 1
-                    and (model_project is not None or len(projects) == 1)
-                )
-                matched_row = matches[0] if matched else None
-            elif item.kind == "code":
+            if located is None:
+                continue
+            model_project = located.entry.project_id
+            for event in reversed(events):
+                data = event.data
+                if (event.type != EventType.TOOL_FINISHED
+                        or str(data.get("tool_name", "")).casefold() != "read"
+                        or data.get("is_error", True) or not data.get("content_sha256")):
+                    continue
                 event_project = data.get("project_id")
+                if model_project and event_project != model_project and (
+                    event_project or len(scope.entries) > 1
+                ):
+                    continue
                 event_path = _event_absolute(scope, data.get("path"), event_project)
-                project_match = (
-                    (model_project == event_project)
-                    if model_project and event_project
-                    else (not model_project or len(scope.entries) == 1)
-                )
-                matched = (
-                    located is not None
-                    and event.type.value == "tool_finished"
-                    and str(data.get("tool_name", "")).casefold() == "read"
-                    and not data.get("is_error", True)
-                    and event_path is not None
-                    and Path(event_path).resolve() == located.path
-                    and project_match
-                    and data.get("content_sha256") is not None
-                    and data["content_sha256"] == read_fingerprint(
-                        located.entry.root, located.relative,
-                    )
-                )
-            else:
-                event_project = data.get("project_id")
-                matched = (
-                    data.get("tool_use_id") == item.reference
-                    and event.id in successful_checks
-                    and (not model_project or event_project == model_project)
-                )
-            if matched:
-                if item.kind == "code":
+                if (event_path is not None and Path(event_path).resolve() == located.path
+                        and data["content_sha256"] == read_fingerprint(
+                            located.entry.root, located.relative,
+                        )):
                     item.reference = data["path"]
-                    item.project_id = data.get("project_id") or model_project
-                elif item.kind == "query":
-                    item.project_id = matched_row.get("project_id") or model_project
-                elif item.kind == "validation":
-                    item.project_id = data.get("project_id")
-                item.event_id, item.verified = event.id, True
-                if item.project_id:
-                    touched = getattr(session, "touched_project_ids", None)
-                    if isinstance(touched, list) and item.project_id not in touched:
-                        touched.append(item.project_id)
-                        session.events.append(AgentEvent(
-                            type=EventType.PROJECT_ATTRIBUTED, actor="host",
-                            message="证据归属到项目。",
-                            data={"project_id": item.project_id, "kind": item.kind},
-                        ))
-                break
+                    item.project_id = event_project or model_project
+                    item.event_id = event.id
+                    break
+        elif item.kind == "query":
+            # 跨轮同名不能靠时间先后选择项目或库。同一来源复查仍使用最近的唯一回执。
+            matches = [
+                (event, project or model_project, source)
+                for event, project, source in queries.get(item.reference, [])
+                if not model_project or project == model_project
+                or (not project and len(scope.entries) == 1)
+            ]
+            if len({(project, source) for _, project, source in matches}) != 1:
+                continue
+            latest, model_project, _ = matches[-1]
+            if len(matches) > 1 and matches[-2][0].id == latest.id:
+                continue
+            item.project_id = model_project
+            item.event_id = latest.id
+        else:
+            for event in reversed(checks):
+                event_project = event.data.get("project_id")
+                if (event.data.get("tool_use_id") == item.reference
+                        and event.id in successful_checks
+                        and (not model_project or event_project == model_project)):
+                    item.project_id = event_project
+                    item.event_id = event.id
+                    break
+        item.verified = item.event_id is not None
+        touched = getattr(session, "touched_project_ids", None)
+        if (item.verified and item.project_id and isinstance(touched, list)
+                and item.project_id not in touched):
+            touched.append(item.project_id)
+            session.events.append(AgentEvent(
+                type=EventType.PROJECT_ATTRIBUTED, actor="host",
+                message="证据归属到项目。",
+                data={"project_id": item.project_id, "kind": item.kind},
+            ))
 
     requested_result = assessment.result
     if decision.status.value == "completed":
@@ -466,15 +466,9 @@ def evidence_catalog(session: Any) -> str:
                 references.setdefault(("code", project, path), {
                     "kind": "code", "reference": path, "project_id": project,
                 })
-        elif event.type == EventType.DATABASE_QUERIES_EXECUTED and event.actor == "host":
-            for row in reversed(data.get("queries", [])):
-                name = row.get("query_name") or row.get("name")
-                if (not name or row.get("catalog_info") is not None
-                        or row.get("status", "succeeded") != "succeeded"):
-                    continue
+        elif event.type == EventType.DATABASE_QUERIES_EXECUTED:
+            for name, project, db, row in _query_rows(event):
                 source = row.get("source") or {}
-                project = row.get("project_id")
-                db = source.get("datasource_id") or row.get("datasource_id")
                 references.setdefault(("query", project, db, name), {
                     "kind": "query", "reference": name, "project_id": project,
                     "source": db, "environment": source.get("environment"),

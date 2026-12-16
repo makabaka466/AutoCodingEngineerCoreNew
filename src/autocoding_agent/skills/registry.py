@@ -93,8 +93,9 @@ class SkillRegistry:
                         "Markdown only for that project."
                     )
             if inspect:
-                parts.extend((f"<database_context>\n{database_context}\n</database_context>",
-                              hermes_catalog))
+                if database_context:
+                    parts.append(f"<database_context>\n{database_context}\n</database_context>")
+                parts.append(hermes_catalog)
 
         parts.append("Use the following working methods only in their applicable phases.")
         parts.extend(

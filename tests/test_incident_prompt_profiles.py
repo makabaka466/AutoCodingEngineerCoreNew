@@ -45,11 +45,14 @@ def test_unknown_target_and_confirmed_page_do_not_require_sql():
         kind="page", state="confirmed", label="保存", reason="表单及控件相符",
         source_paths=["Page.cs"],
     )
-    assert "## Previously checked page identity" in _prompt(session, database=False)
+    confirmed = _prompt(session, database=False)
+    assert "## Previously checked page identity" in confirmed
+    assert "page_lookup" not in confirmed and "<database_context>" not in confirmed
     # 收到新命令或新的身份冲突时，重新提供完整定位指引。
     assert investigation_profile(session, allow_compact=False) == "page"
     session.investigation_entry.conflicts.append("标题不符")
     assert "## 1. Assess" in _prompt(session)
+    assert "menu_catalog" not in _prompt(session, database=False)
     session.investigation_entry.state = "excluded"
     assert "## 1. Assess" in _prompt(session)
 

@@ -89,9 +89,20 @@ def test_tool_instructions_match_actual_authorization_and_entry(tmp_path):
     assert "Remaining queries: 4" in live and "wc" not in live
     assert "page_lookup" not in live and "menu_catalog" not in live
     assert "procedure_definition" in live and "business_data" in live
+    assert "unique query names across projects and sources" in live
     session.db_tool_query_calls = 5
     exhausted = investigation_tool_rules(session, tools, 0, database_available=True)
     assert "exhausted" in exhausted and "query_required" not in exhausted
+
+
+def test_new_page_uses_existing_extension_point_without_a_database(tmp_path):
+    session = AgentSession(workspace=str(tmp_path), goal="新增录入页面")
+    prompt = build_phase_prompt(
+        session, AgentMode.INSPECT, SkillRegistry(), None, "unavailable", "", "",
+        database_available=False,
+    )
+    assert "new page or feature" in prompt and "never in entry.source_paths" in prompt
+    assert "menu_catalog" not in prompt and "<database_context>" not in prompt
 
 
 def test_evidence_catalog_preserves_project_and_source_and_ignores_read_only_shell(tmp_path):
