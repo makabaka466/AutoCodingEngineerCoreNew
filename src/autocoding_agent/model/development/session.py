@@ -102,6 +102,10 @@ class AgentSession(BaseModel):
         default=0, ge=0,
         description="本会话通过 ace-db 只读工具执行的成功查询数；用于限制工具查询总量。",
     )
+    budget_extensions: dict[str, int] = Field(
+        default_factory=dict,
+        description="按预算类型持久化的自动延长期次；重启或恢复会话后不重置。",
+    )
     replan_rounds: int = 0
     cycle_number: int = Field(default=1, ge=1)
     cycle_objective: str | None = None

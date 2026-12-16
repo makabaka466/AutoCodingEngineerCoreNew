@@ -18,6 +18,7 @@ class ImplementationAudit:
     def record_check(
         self, session: AgentSession, command_id: str, *,
         reported_paths: list[str] | tuple[str, ...] = (), interrupted: bool = False,
+        confirmed_paths: list[str] | tuple[str, ...] = (),
     ) -> None:
         """以授权时的文件指纹核对实际结果，非Git项目也不依赖模型自报。"""
         snapshot = session.approved_execution
@@ -27,6 +28,7 @@ class ImplementationAudit:
             session.implementation_report = audit_implementation(
                 session, snapshot, command_id,
                 reported_paths=reported_paths, interrupted=interrupted,
+                confirmed_paths=confirmed_paths,
             )
         except Exception:
             # 核对自身失败也不能盖掉原始运行异常或把写入结果当成已知。

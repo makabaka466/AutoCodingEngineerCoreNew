@@ -13,6 +13,7 @@ from autocoding_agent.model.runtime.result import RuntimeResult
 from autocoding_agent.model.runtime.turn import AgentMode, RuntimeTurn
 from autocoding_agent.model.task.state import TaskState
 from autocoding_agent.ports.runtime import AgentRuntime
+from autocoding_agent.services.approval.authorization import approved_write_rules
 from autocoding_agent.services.model_runtime.invocation import invoke_model
 
 
@@ -28,6 +29,7 @@ class HandlerContext:
     additional_dirs: tuple[str, ...] = ()
     workspace_roots: tuple[str, ...] = ()
     root_projects: dict[str, str] | None = None
+    project_roots: dict[str, str] | None = None
     run_id: str | None = None
     runtime_event_sink: Callable[[RuntimeActivity], None] | None = None
     attachment_paths: tuple[str, ...] = ()
@@ -65,6 +67,18 @@ class StateHandler:
             rule for rule in (*profile.allowed_tools, *context.extra_allowed_tools)
             if rule.split("(", 1)[0].strip() not in excluded
         ]
+        if self.mode == AgentMode.IMPLEMENT and context.approved_execution is not None:
+            # 审批快照决定精确可写文件；不再下发无路径限制的 Edit/Write。
+            allowed_rules = [
+                rule for rule in allowed_rules
+                if rule not in {"Edit", "Write"}
+                and not (rule.startswith(("Edit(", "Write(")))
+            ]
+            if not excluded.intersection({"Edit", "Write"}):
+                allowed_rules += list(approved_write_rules(
+                    context.approved_execution, context.workspace,
+                    context.project_roots or {},
+                ))
         turn = RuntimeTurn(
             session_id=context.session_id,
             model_override=context.model_override,

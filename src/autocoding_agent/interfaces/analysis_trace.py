@@ -330,6 +330,20 @@ class AnalysisTrace:
             if failed:
                 detail += "\n" + public_text(data.get("error") or event.message, 800)
             detail += "\n仅展示已有查询审计摘要，不包含原始SQL、参数值或业务结果行。"
+        elif kind == "auto_recovery_started":
+            action_labels = {
+                "auto_correct": "正在纠正工具使用方式",
+                "reconcile": "正在只读核对已执行内容",
+                "continue_approved": "正在原审批范围内继续剩余修改",
+            }
+            action = str(data.get("action") or "")
+            title = "自动恢复"
+            summary = public_text(
+                action_labels.get(action, action or event.message), 180,
+            )
+            detail = public_text(data.get("reason") or event.message)
+            if data.get("kind"):
+                detail += "\n类型：" + public_text(data["kind"])
         elif kind in {"policy_repair_requested", "decision_repaired", "recovery_required",
                       "runtime_failed", "runtime_interrupted", "verification_failed"}:
             title = "调查调整" if "repair" in kind else "执行受阻"

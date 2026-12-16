@@ -25,8 +25,20 @@ def database_tool_rules(
 """
 
 
-def investigation_tool_rules(
-    session: Any, allowed_tools: Sequence[str], remaining_queries: int,
+def implementation_tool_rules(allowed_tools: Sequence[str]) -> str:
+    """实施阶段只说明本轮真实提供的受控自检能力，不宣称禁止所有命令。"""
+
+    return (
+        "\n## Implementation self-check tools\n"
+        + read_only_command_rules(allowed_tools)
+        + "Edit/Write are limited to files listed in the approved snapshot. "
+        "If a required file is outside that scope, stop before writing and request a "
+        "scoped modify proposal. Host file fingerprints and patches are authoritative for "
+        "what changed.\n"
+    )
+
+
+def investigation_tool_rules(    session: Any, allowed_tools: Sequence[str], remaining_queries: int,
     *, database_available: bool, incident: bool = False,
 ) -> str:
     """工具可用、仅可提交查询计划、无数据源三种情况互斥。额度耗尽不能换通道重试。"""

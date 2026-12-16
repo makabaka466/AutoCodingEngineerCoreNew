@@ -28,4 +28,26 @@ def evidence_progress(session: AgentSession) -> frozenset[tuple[str, str]]:
                     "datasource_id"
                 )
                 progress.add((f"db:{source}", str(row.get("sql_fingerprint"))))
+        elif event.type == EventType.DECISION_RECORDED:
+            assessment = data.get("assessment")
+            if not isinstance(assessment, dict):
+                continue
+            for item in assessment.get("evidence", []) or []:
+                if not isinstance(item, dict) or not item.get("verified"):
+                    continue
+                progress.add((
+                    "evidence",
+                    f"{item.get('kind')}:{item.get('project_id')}:"
+                    f"{item.get('reference')}:{item.get('event_id')}",
+                ))
+            for item in assessment.get("confirmed", []) or []:
+                if isinstance(item, str) and item.strip():
+                    progress.add(("finding", item.strip()[:120]))
+    entry = getattr(session, "investigation_entry", None)
+    if entry is not None and getattr(entry, "state", "") == "confirmed":
+        progress.add((
+            "entry",
+            f"{getattr(entry, 'kind', '')}:{getattr(entry, 'label', '')}:"
+            + "|".join(getattr(entry, "source_paths", []) or []),
+        ))
     return frozenset(progress)

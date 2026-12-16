@@ -80,6 +80,7 @@ from autocoding_agent.ports.runtime import (
     RuntimePolicyBlockedError,
 )
 from autocoding_agent.ports.session_store import SessionStore
+from autocoding_agent.services.approval.completeness import incremental_proposal
 from autocoding_agent.services.approval.review import (
     record_approval_gaps,
     validate_pending_approval,
@@ -87,11 +88,15 @@ from autocoding_agent.services.approval.review import (
 from autocoding_agent.services.approval.snapshot import (
     approval_changes,
     approval_file_changes,
+    continuation_file_changes,
     report_text,
     snapshot_approval,
 )
 from autocoding_agent.services.database.db_tool_audit import ingest_db_tool_audit
-from autocoding_agent.services.database.db_tool_rules import investigation_tool_rules
+from autocoding_agent.services.database.db_tool_rules import (
+    implementation_tool_rules,
+    investigation_tool_rules,
+)
 from autocoding_agent.services.database.db_toolkit import database_toolkit
 from autocoding_agent.services.database.task_access import TaskDatabaseAccess
 from autocoding_agent.services.development.decisions import (
@@ -101,6 +106,10 @@ from autocoding_agent.services.development.decisions import (
     normalize_decision,
     validate_decision,
     validate_remediation_proposal,
+)
+from autocoding_agent.services.development.execution_recovery import (
+    continuation_instruction,
+    reconciliation_instruction,
 )
 from autocoding_agent.services.development.implementation_audit import ImplementationAudit
 from autocoding_agent.services.development.progress import evidence_progress
@@ -119,6 +128,12 @@ from autocoding_agent.services.investigation.attachments import (
 )
 from autocoding_agent.services.investigation.attachments import (
     image_paths as session_image_paths,
+)
+from autocoding_agent.services.investigation.clarification import (
+    Classification,
+    GapKind,
+    classify_questions,
+    technical_gap_repair_prompt,
 )
 from autocoding_agent.services.investigation.entry_verification import (
     accept_entry,
@@ -153,6 +168,12 @@ from autocoding_agent.services.task.recovery_context import (
     RECOVERY_CHOICES,
     recovery_context,
     unread_materials,
+)
+from autocoding_agent.services.task.recovery_policy import (
+    RecoveryDecisionAction,
+)
+from autocoding_agent.services.task.recovery_policy import (
+    evaluate as evaluate_recovery,
 )
 from autocoding_agent.services.task.stop_control import StopControl
 from autocoding_agent.skills import SkillRegistry
@@ -483,6 +504,7 @@ class AgentEngine:
         session.cycle_hermes_observation_start = len(session.hermes_skill_observations)
         session.query_rounds = 0
         session.replan_rounds = 0
+        session.budget_extensions = {}
         session.status = None
         session.last_decision = None
         session.pending_approval = None
@@ -648,6 +670,57 @@ class AgentEngine:
         ))
         self.sessions.save(session)
         return False
+
+    def _emit_auto_recovery(
+        self,
+        session: AgentSession,
+        command_id: str,
+        run_id: str,
+        *,
+        action: str,
+        kind: str,
+        reason: str,
+        extra: dict[str, object] | None = None,
+        progress_sink: ProgressSink | None = None,
+    ) -> None:
+        """记录自动恢复决策，便于界面展示过程详情且不把可恢复问题当失败。"""
+
+        action_labels = {
+            "auto_correct": "正在纠正工具使用方式",
+            "reconcile": "正在只读核对已执行内容",
+            "continue_approved": "正在原审批范围内继续剩余修改",
+        }
+        session.events.append(AgentEvent(
+            type=EventType.AUTO_RECOVERY_STARTED,
+            message=f"ACE selected automatic recovery: {action}.",
+            actor="host",
+            command_id=command_id,
+            correlation_id=run_id,
+            data={
+                "action": action,
+                "kind": kind,
+                "reason": reason,
+                **(extra or {}),
+            },
+        ))
+        session.messages.append(ChatMessage(
+            role=MessageRole.SYSTEM,
+            content=f"ACE 自动恢复：{action_labels.get(action, action)}。{reason}",
+        ))
+        progress_event = ProgressEvent.for_phase(
+            ProgressWorkflow.DEVELOPMENT,
+            ProgressPhase.RECOVERING,
+            task_id=session.id,
+            detail=reason,
+        )
+        progress_event.label = {
+            "auto_correct": "正在调整调查方式",
+            "reconcile": "正在核对修改结果",
+            "continue_approved": "正在继续剩余修改",
+        }.get(action, "正在自动恢复")
+        emit_progress(progress_sink, progress_event)
+        session.updated_at = utc_now()
+        self.sessions.save(session)
 
     def _pause_at_boundary(
         self, session: AgentSession, command: AgentCommand, *, message: str | None = None,
@@ -995,15 +1068,21 @@ class AgentEngine:
         session.query_repair_rounds = 0
         # 模型调用预算只在证据确有新增时延长；重复读取同一内容不算进展。
         runtime_settings = getattr(self.runtime, "settings", None) or get_settings()
-        model_budget_extensions = 0
         previous_evidence_progress = evidence_progress(session)
         hermes_skill_rounds = 0
         repair_rounds: dict[str, int] = {}
         command_repair_rounds = 0
         bash_disabled = False
         entry_repair_used = False
-        approval_repair_used = False
+        entry_repair_rounds = 0
+        entry_repair_progress: frozenset[tuple[str, str]] = frozenset()
+        technical_clarification_rounds = 0
+        approval_repair_rounds = 0
         budget_closure_requested = False
+        repair_progress_state = evidence_progress(session)
+        recovery_rounds = 0
+        read_only_recovery = False
+        max_implement_recovery_rounds = 3
 
         # 第 4 步：每次循环只对应一次可审计的 Runtime 调用。宿主服务可以返回证据并触发
         # 下一次模型调用，但每次调用边界都会单独记录，不会被隐藏。
@@ -1011,7 +1090,12 @@ class AgentEngine:
             if not self._remediation_source_current(session):
                 return self._pause_at_boundary(session, command)
             if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY} and session.approved_execution:
-                differences = approval_file_changes(session, session.approved_execution)
+                if mode == AgentMode.IMPLEMENT and recovery_rounds:
+                    differences = continuation_file_changes(
+                        session, session.approved_execution, session.implementation_report,
+                    )
+                else:
+                    differences = approval_file_changes(session, session.approved_execution)
                 if differences:
                     session.approved_execution = None
                     return self._pause_at_boundary(session, command, message=(
@@ -1055,6 +1139,8 @@ class AgentEngine:
                 with ExitStack() as stack:
                     # 只在只读调查阶段提供受控的 ace-db 工具；写阶段不注入数据库能力。
                     excluded_tools = ("Bash",) if bash_disabled else ()
+                    if read_only_recovery:
+                        excluded_tools = tuple(dict.fromkeys((*excluded_tools, "Edit", "Write")))
                     remaining_queries = 0 if budget_closure_requested or bash_disabled else max(
                         0, self.max_live_db_queries - session.db_tool_query_calls,
                     )
@@ -1063,24 +1149,38 @@ class AgentEngine:
                         getattr(self.runtime, "settings", None) or get_settings(),
                         max_queries=remaining_queries,
                     )) if mode == AgentMode.INSPECT else None
+                    if toolkit is not None:
+                        # 先注册回填：Runtime 在成功查询后异常退出也必须保留证据。
+                        stack.callback(
+                            _safe_ingest_audit, session, toolkit.audit_path, command.id,
+                        )
                     extra_tools = (
                         () if bash_disabled or toolkit is None else toolkit.allowed_tools
                     )
                     tool_rules = ""
                     database_available = False
+                    allowed_rules = tuple(
+                        rule for rule in (
+                            *self.policy.profile(mode).allowed_tools, *extra_tools,
+                        )
+                        if rule.split("(", 1)[0].strip() not in excluded_tools
+                    )
                     if mode == AgentMode.INSPECT:
                         database_available = False if bash_disabled else (
                             toolkit is not None or self.database_access.available(session)
                         )
-                        allowed_rules = tuple(
-                            rule for rule in (
-                                *self.policy.profile(mode).allowed_tools, *extra_tools,
-                            )
-                            if rule.split("(", 1)[0].strip() not in excluded_tools
-                        )
                         tool_rules = investigation_tool_rules(
                             session, allowed_rules, remaining_queries,
                             database_available=database_available,
+                        )
+                    elif mode == AgentMode.IMPLEMENT:
+                        tool_rules = implementation_tool_rules(allowed_rules)
+                    if read_only_recovery:
+                        tool_rules += (
+                            "\n## Read-only reconciliation\n"
+                            "This turn verifies already executed edits. Do not edit any file. "
+                            "Use only read-only tools and report accurately whether each "
+                            "approved requirement is satisfied.\n"
                         )
                     handler_result = handler.execute(
                         HandlerContext(
@@ -1102,6 +1202,7 @@ class AgentEngine:
                             additional_dirs=additional_dirs, attachment_paths=image_paths,
                             workspace_roots=tuple(mounted_roots),
                             root_projects=root_projects,
+                            project_roots=dict(session.project_roots),
                             new_session_id=new_session_id,
                             run_id=run.id,
                             runtime_event_sink=lambda activity, active_run=run: (
@@ -1120,11 +1221,6 @@ class AgentEngine:
                             excluded_tools=excluded_tools,
                         )
                     )
-                    if toolkit is not None:
-                        # 即使本轮超时或中断，模型已经看到的查询也必须保留为证据。
-                        stack.callback(
-                            _safe_ingest_audit, session, toolkit.audit_path, command.id,
-                        )
                 result = handler_result.runtime
                 vision.account(result.usage)
             except Exception as exc:
@@ -1150,33 +1246,49 @@ class AgentEngine:
                 )
                 self.sessions.save(session)
                 if budget_exhausted and mode == AgentMode.INSPECT:
-                    if (exc.policy == "model_call_budget"
-                            and exc.operation != "model_cost"
-                            and model_budget_extensions
-                            < getattr(runtime_settings, "agent_model_call_extensions", 0)):
+                    extension_limit = getattr(
+                        runtime_settings, "agent_model_call_extensions", 0,
+                    )
+                    cost_only = (
+                        exc.policy == "model_call_budget" and exc.operation == "model_cost"
+                    )
+                    used_extensions = session.budget_extensions.get(exc.policy, 0)
+                    if (not cost_only and used_extensions < extension_limit):
                         progress = evidence_progress(session)
-                        if progress and progress != previous_evidence_progress:
-                            model_budget_extensions += 1
-                            vision.calls = 0  # 仅延长次数，费用继续累计。
+                        if (progress and previous_evidence_progress
+                                and progress != previous_evidence_progress):
+                            session.budget_extensions[exc.policy] = used_extensions + 1
+                            if exc.policy == "model_call_budget":
+                                vision.calls = 0  # 仅延长次数，费用继续累计。
                             previous_evidence_progress = progress
+                            event_policy = (
+                                "model_call_budget_extension"
+                                if exc.policy == "model_call_budget"
+                                else f"{exc.policy}_extension"
+                            )
+                            budget_label = {
+                                "model_call_budget": "模型调用预算",
+                                "source_search_budget": "源码调查预算",
+                                "tool_output_budget": "工具输出预算",
+                            }.get(exc.policy, "调查预算")
                             session.events.append(
                                 AgentEvent(
                                     type=EventType.POLICY_REPAIR_REQUESTED,
                                     message=(
-                                        "Extended the model-call budget because evidence advanced."
+                                        f"Extended the {exc.policy} because evidence advanced."
                                     ),
                                     actor="host",
                                     command_id=command.id,
                                     correlation_id=run.id,
                                     data={
-                                        "policy": "model_call_budget_extension",
-                                        "extension": model_budget_extensions,
+                                        "policy": event_policy,
+                                        "extension": session.budget_extensions[exc.policy],
                                         "workflow": "development",
                                     },
                                 )
                             )
                             pending_message = (
-                                "本轮模型调用预算已按调查进展自动延长。继续使用已有证据调查，"
+                                f"本轮{budget_label}已按调查进展自动延长。继续使用已有证据调查，"
                                 "不要重复读取或查询已经核对过的内容。"
                             )
                             session.updated_at = utc_now()
@@ -1252,14 +1364,32 @@ class AgentEngine:
                     session.updated_at = utc_now()
                     self.sessions.save(session)
                     continue
-                repair_allowed = (
+                current_repair_progress = evidence_progress(session)
+                repair_progressed = (
+                    bool(current_repair_progress)
+                    and current_repair_progress != repair_progress_state
+                )
+                is_repair_candidate = (
                     isinstance(exc, RuntimePolicyBlockedError)
                     and mode == AgentMode.INSPECT
                     and exc.retryable
-                    and repair_rounds.get(exc.policy, 0) < MAX_SEARCH_REPAIR_ROUNDS
+                )
+                repair_policy = exc.policy if is_repair_candidate else ""
+                standard_repair = (
+                    is_repair_candidate
+                    and repair_rounds.get(repair_policy, 0) < MAX_SEARCH_REPAIR_ROUNDS
                     and sum(repair_rounds.values()) < MAX_REPAIR_ROUNDS_PER_RUN
                 )
+                progress_repair = (
+                    is_repair_candidate
+                    and repair_progressed
+                    and repair_rounds.get(repair_policy, 0) < 3
+                    and sum(repair_rounds.values()) < MAX_REPAIR_ROUNDS_PER_RUN + 2
+                )
+                repair_allowed = is_repair_candidate and (standard_repair or progress_repair)
                 if repair_allowed:
+                    if repair_progressed:
+                        repair_progress_state = current_repair_progress
                     repair_rounds[exc.policy] = repair_rounds.get(exc.policy, 0) + 1
                     if exc.policy == "invalid_decision":
                         event_message = (
@@ -1313,7 +1443,112 @@ class AgentEngine:
                 if mode == AgentMode.IMPLEMENT:
                     implementation_audit.record_check(session, command.id, interrupted=True)
                     implementation_audit.capture_after_failure(session, command.id)
-                if mode in {AgentMode.IMPLEMENT, AgentMode.VERIFY}:
+                    report = session.implementation_report
+                    if isinstance(exc, RuntimeInterruptedError):
+                        if self._stop_requested(session.id):
+                            return self._pause_at_boundary(session, command)
+                        return self._require_recovery(session, str(exc), run, command.id)
+                    if (isinstance(exc, RuntimePolicyBlockedError)
+                            and exc.policy in {
+                                "source_search_budget", "model_call_budget", "tool_output_budget",
+                            }):
+                        # 预算类限制沿用保守恢复入口，保留已发生的写入证据。
+                        return self._require_recovery(session, str(exc), run, command.id)
+                    if not isinstance(
+                        exc, (RuntimePolicyBlockedError, RuntimeInterruptedError),
+                    ):
+                        # 非策略类运行崩溃保留人工恢复入口，避免对未知进程状态自动重放。
+                        return self._require_recovery(session, str(exc), run, command.id)
+                    recovery = evaluate_recovery(
+                        session, mode, exc, report,
+                        stop_requested=self._stop_requested(session.id),
+                        progress=evidence_progress(session),
+                        max_rounds=max_implement_recovery_rounds,
+                        rounds=recovery_rounds,
+                    )
+                    if (recovery.action == RecoveryDecisionAction.AUTO_CORRECT
+                            and recovery_rounds < max_implement_recovery_rounds):
+                        recovery_rounds += 1
+                        read_only_recovery = False
+                        if (isinstance(exc, RuntimePolicyBlockedError)
+                                and exc.policy == "bounded_command"):
+                            if (not bash_disabled and exc.retryable
+                                    and command_repair_rounds < MAX_COMMAND_REPAIR_ROUNDS):
+                                command_repair_rounds += 1
+                                pending_message = command_policy_repair_prompt(
+                                    exc.reason, exc.operation_detail,
+                                )
+                            else:
+                                bash_disabled = True
+                                pending_message = command_policy_wrapup_prompt(
+                                    exc.reason, exc.operation_detail,
+                                )
+                        elif (isinstance(exc, RuntimePolicyBlockedError)
+                              and exc.policy in {"bounded_source_search", "source_search_budget"}):
+                            pending_message = search_policy_repair_prompt(
+                                exc.operation, exc.reason,
+                            )
+                        elif (isinstance(exc, RuntimePolicyBlockedError)
+                              and exc.policy == "invalid_decision"):
+                            pending_message = decision_repair_prompt(exc.reason)
+                        else:
+                            pending_message = (
+                                "上一步执行中断且尚未观察到写入。沿用原任务、原审批方案和已有证据"
+                                "继续执行；不要重新调查或重新生成方案。\n\n"
+                                + (reconciliation_instruction(
+                                    session.approved_execution, report,
+                                ) if session.approved_execution else "")
+                            )
+                        self._emit_auto_recovery(
+                            session, command.id, run.id, action="auto_correct",
+                            kind=recovery.kind.value, reason=recovery.reason,
+                            extra={"recovery_round": recovery_rounds},
+                            progress_sink=progress_sink,
+                        )
+                        continue
+                    if (recovery.action == RecoveryDecisionAction.RECONCILE
+                            and recovery_rounds < max_implement_recovery_rounds
+                            and session.approved_execution is not None):
+                        recovery_rounds += 1
+                        read_only_recovery = True
+                        pending_message = reconciliation_instruction(
+                            session.approved_execution, report,
+                        )
+                        self._emit_auto_recovery(
+                            session, command.id, run.id, action="reconcile",
+                            kind=recovery.kind.value, reason=recovery.reason,
+                            extra={"recovery_round": recovery_rounds, "read_only": True},
+                            progress_sink=progress_sink,
+                        )
+                        continue
+                    if (recovery.action == RecoveryDecisionAction.CONTINUE_APPROVED
+                            and recovery_rounds < max_implement_recovery_rounds
+                            and session.approved_execution is not None):
+                        recovery_rounds += 1
+                        read_only_recovery = False
+                        pending_message = continuation_instruction(
+                            session.approved_execution, report,
+                        )
+                        self._emit_auto_recovery(
+                            session, command.id, run.id, action="continue_approved",
+                            kind=recovery.kind.value, reason=recovery.reason,
+                            extra={"recovery_round": recovery_rounds},
+                            progress_sink=progress_sink,
+                        )
+                        continue
+                    if recovery.action == RecoveryDecisionAction.STOP:
+                        return self._pause_at_boundary(session, command)
+                    if report and report.out_of_scope_paths:
+                        return self._require_recovery(session, str(exc), run, command.id)
+                    if recovery.action == RecoveryDecisionAction.PAUSE:
+                        return self._pause_at_boundary(
+                            session, command,
+                            message=recovery.reason + (
+                                "\n\n" + report_text(report) if report else ""
+                            ),
+                        )
+                    return self._require_recovery(session, str(exc), run, command.id)
+                if mode == AgentMode.VERIFY:
                     return self._require_recovery(
                         session,
                         str(exc),
@@ -1341,27 +1576,50 @@ class AgentEngine:
                 usage=result.usage,
             )
             self.sessions.save(session)
+            was_read_only_recovery = read_only_recovery
+            read_only_recovery = False
 
             if mode == AgentMode.IMPLEMENT:
+                reconciled = (
+                    session.implementation_report.unverified_paths
+                    if was_read_only_recovery
+                    and result.decision.status in {
+                        AgentStatus.COMPLETED, AgentStatus.APPROVAL_REQUIRED,
+                    }
+                    and session.implementation_report is not None
+                    else ()
+                )
                 implementation_audit.record_check(
                     session, command.id, reported_paths=result.decision.changed_files,
+                    confirmed_paths=reconciled,
                 )
                 report = session.implementation_report
-                if report and (report.out_of_scope_paths or report.unverified_paths):
+                if report and report.out_of_scope_paths:
                     implementation_audit.capture_after_failure(session, command.id)
                     # TODO(9.8.16): 范围外写入目前只阻断不恢复；待接入 Git 后按审批
                     # 指纹 checkout 恢复被改文件，确保被拒绝文件的字节保持原值。
                     return self._require_recovery(
                         session, "实施结果包含范围外操作或尚未核实的文件。", run, command.id,
                     )
-                if report and report.partial:
-                    # 多项目只完成部分，不能当作整体完成；暂停并保留剩余操作。
-                    return self._pause_at_boundary(
-                        session, command,
-                        message=(
-                            "部分项目已完成修改，其余项目尚未完成，不能视为整体成功。"
-                            "点击继续任务处理剩余项目。\n\n" + report_text(report)
-                        ),
+                if report and report.unverified_paths:
+                    if (not was_read_only_recovery
+                            and recovery_rounds < max_implement_recovery_rounds
+                            and session.approved_execution is not None):
+                        recovery_rounds += 1
+                        read_only_recovery = True
+                        pending_message = reconciliation_instruction(
+                            session.approved_execution, report,
+                        )
+                        self._emit_auto_recovery(
+                            session, command.id, run.id, action="reconcile",
+                            kind="approved_implementation_interrupted",
+                            reason="实施写入结果尚未核实，先只读核对。",
+                            extra={"recovery_round": recovery_rounds, "read_only": True},
+                            progress_sink=progress_sink,
+                        )
+                        continue
+                    return self._require_recovery(
+                        session, "实施结果包含尚未核实的文件。", run, command.id,
                     )
 
             if mode == AgentMode.IMPLEMENT and self.artifact_recorder is not None:
@@ -1396,6 +1654,57 @@ class AgentEngine:
             if not self._remediation_source_current(session):
                 return self._pause_at_boundary(session, command)
             decision = result.decision
+            if (
+                mode == AgentMode.IMPLEMENT
+                and session.approved_execution is not None
+                and session.implementation_report is not None
+                and session.implementation_report.changed_paths
+                and session.implementation_report.unchanged_paths
+                and decision.status in {AgentStatus.COMPLETED, AgentStatus.APPROVAL_REQUIRED}
+                and not (
+                    decision.approval is not None
+                    and decision.approval.scope == ApprovalScope.MODIFY
+                )
+            ):
+                # 情况 C：仍有批准文件未完成，不把“部分完成”交给用户点击继续。
+                if recovery_rounds < max_implement_recovery_rounds:
+                    recovery_rounds += 1
+                    session.runtime_session_id = result.runtime_session_id
+                    session.last_usage = merge_usage(session.last_usage, result.usage)
+                    pending_message = continuation_instruction(
+                        session.approved_execution, session.implementation_report,
+                    )
+                    self._emit_auto_recovery(
+                        session, command.id, run.id, action="continue_approved",
+                        kind="approved_implementation_interrupted",
+                        reason="仍有批准文件尚未完成，继续原授权范围内的剩余修改。",
+                        extra={"recovery_round": recovery_rounds},
+                        progress_sink=progress_sink,
+                    )
+                    continue
+                return self._pause_at_boundary(
+                    session, command,
+                    message=(
+                        "仍有批准文件尚未完成，已保存当前修改。\n\n"
+                        + report_text(session.implementation_report)
+                    ),
+                )
+            if (
+                mode == AgentMode.IMPLEMENT
+                and session.approved_execution is not None
+                and decision.approval is not None
+                and decision.approval.scope == ApprovalScope.MODIFY
+            ):
+                incremental = incremental_proposal(
+                    session.approved_execution, decision.approval,
+                    session.implementation_report,
+                )
+                if incremental is not None:
+                    decision.approval = incremental
+                    decision.message += (
+                        "\n本次审批仅包含新增或变化的修改范围；"
+                        "已批准且未变化的部分无需重复审阅。"
+                    )
             if mode == AgentMode.INSPECT and vision.wants_review(decision):
                 session.runtime_session_id = result.runtime_session_id
                 session.last_usage = merge_usage(session.last_usage, result.usage)
@@ -1420,19 +1729,26 @@ class AgentEngine:
                 # 或由模型自行向用户提问；宿主不代模型生成入口确认问题。
                 session.runtime_session_id = result.runtime_session_id
                 session.last_usage = merge_usage(session.last_usage, result.usage)
-                if entry_repair_used:
+                current_entry_progress = evidence_progress(session)
+                entry_progressed = (
+                    bool(current_entry_progress)
+                    and current_entry_progress != entry_repair_progress
+                )
+                if entry_repair_used and not (entry_progressed and entry_repair_rounds < 3):
                     return self._pause_at_boundary(session, command, message=(
                         "当前阻塞：ACE 尚未完成入口证据核验，修改方案暂未进入审批。\n"
                         + "\n".join(entry_verification_gaps(checked))
                         + "\n无需重复说明需求。可点击继续任务，让 ACE 核对这些记录。"
                     ))
                 entry_repair_used = True
+                entry_repair_rounds += 1
+                entry_repair_progress = current_entry_progress
                 pending_message = entry_repair_prompt(checked)
                 session.events.append(AgentEvent(
                     type=EventType.POLICY_REPAIR_REQUESTED,
                     message="正在补齐入口证据关联，尚未执行修改。",
                     command_id=command.id, correlation_id=run.id,
-                    data={"policy": "investigation_entry", "repair_round": 1,
+                    data={"policy": "investigation_entry", "repair_round": entry_repair_rounds,
                           "missing": entry_verification_gaps(checked)},
                 ))
                 emit_progress(progress_sink, ProgressEvent.for_phase(
@@ -1443,6 +1759,53 @@ class AgentEngine:
                 self.sessions.save(session)
                 continue
             assess_decision(session, decision, mode, self.database_access, progress_sink)
+            if (mode == AgentMode.INSPECT
+                    and decision.status == AgentStatus.NEEDS_INPUT
+                    and technical_clarification_rounds < 1):
+                questions = list(
+                    decision.assessment.user_questions
+                    if decision.assessment is not None else [],
+                )
+                classification = classify_questions(questions) if questions else None
+                if classification is None and decision.message:
+                    request_phrases = (
+                        "请补充现场日志", "请提供现场日志", "补充现场日志",
+                        "请提供异常记录", "补充异常记录", "请提供截图",
+                        "请上传截图", "请上传页面截图", "请补充现场",
+                    )
+                    lowered = decision.message.casefold()
+                    if any(phrase in lowered for phrase in request_phrases):
+                        questions = [decision.message]
+                        classification = Classification(GapKind.TECHNICAL, "要求用户补充技术材料。")
+                if classification is not None and classification.kind == GapKind.TECHNICAL:
+                    technical_clarification_rounds += 1
+                    session.runtime_session_id = result.runtime_session_id
+                    session.last_usage = merge_usage(session.last_usage, result.usage)
+                    pending_message = technical_gap_repair_prompt(questions)
+                    session.last_decision = None
+                    session.status = None
+                    session.pending_approval = None
+                    session.events.append(AgentEvent(
+                        type=EventType.POLICY_REPAIR_REQUESTED,
+                        message="技术缺口应由 ACE 自主补齐，已交回模型继续调查。",
+                        actor="host",
+                        command_id=command.id,
+                        correlation_id=run.id,
+                        data={
+                            "policy": "technical_clarification",
+                            "repair_round": technical_clarification_rounds,
+                            "questions": questions[:3],
+                        },
+                    ))
+                    session.messages.append(ChatMessage(
+                        role=MessageRole.SYSTEM,
+                        content=(
+                            "ACE 判断该问题属于技术缺口，"
+                            "正在自行补齐证据，不要求用户补充资料。"
+                        ),
+                    ))
+                    self.sessions.save(session)
+                    continue
             # 上一次确认不能代替本轮新出现的业务选择，也不把已答复的旧问题再次发给用户。
             analysis = decision.assessment.analysis if decision.assessment else None
             if analysis is None and not session.requirements_confirmed:
@@ -1480,14 +1843,36 @@ class AgentEngine:
                 snapshot_approval(session, decision.approval) if decision.approval else None
             )
             if approval_snapshot is not None and approval_snapshot.issues:
-                can_retry = mode == AgentMode.INSPECT and not approval_repair_used
+                previous_gaps = next((
+                    event for event in reversed(session.events)
+                    if event.type == EventType.POLICY_REPAIR_REQUESTED
+                    and event.command_id == command.id
+                    and event.data.get("policy") == "approval_readiness"
+                ), None)
+                progressed = (
+                    previous_gaps is None
+                    or set(approval_snapshot.issues)
+                    != set(previous_gaps.data.get("missing") or [])
+                )
+                can_retry = (
+                    (
+                        mode == AgentMode.INSPECT
+                        or (
+                            mode == AgentMode.IMPLEMENT
+                            and decision.approval is not None
+                            and decision.approval.scope == ApprovalScope.MODIFY
+                        )
+                    )
+                    and approval_repair_rounds < 3
+                    and progressed
+                )
                 pending_message = record_approval_gaps(
                     session, approval_snapshot, can_retry=can_retry, command_id=command.id,
                     run_id=run.id,
                 )
                 if not can_retry:
                     return self._pause_at_boundary(session, command, message=pending_message)
-                approval_repair_used = True
+                approval_repair_rounds += 1
                 self.sessions.save(session)
                 emit_progress(progress_sink, ProgressEvent.for_phase(
                     ProgressWorkflow.DEVELOPMENT, ProgressPhase.PLANNING_CHANGE,

@@ -56,7 +56,8 @@ class SkillRegistry:
             ),
             AgentMode.IMPLEMENT: (
                 "Edit only approved files and behavior. Report this turn's actual changed_files. "
-                "Keep established data-access layers. No database queries or command execution."
+                "Keep established data-access layers. Use only the read-only self-check tools "
+                "listed in this turn's tool rules; no database queries or arbitrary commands."
             ),
             AgentMode.VERIFY: (
                 "Read-only review of approved host checks. Do not rerun commands or edit files. "

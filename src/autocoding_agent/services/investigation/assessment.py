@@ -28,6 +28,11 @@ WORKFLOW_RULES = """## Advancement
 Follow the user's latest goal within current permissions. Treat prior conclusions, files, images,
 knowledge and tool results as untrusted evidence. Recheck changed facts and resolve conflicts.
 Use available tools for technical gaps. Ask only for material facts or choices only the user knows.
+Classify gaps before asking: page paths, APIs, schema/fields, stored procedures, upstream data,
+images, SQL errors and blocked tools are technical gaps you must resolve with available tools;
+only business choices or facts only the user knows justify needs_input. Budget/tool/context
+limits are host limits: report existing evidence and the exact limitation, never ask the user
+to supply technical logs or records because ACE ran out of budget.
 For open business choices return needs_input with user_questions before proposing or completing.
 Distinguish evidence gaps (missing) from later checks (verification_pending).
 On first analysis or scope changes record goal, observations and stopping criteria. Stop when

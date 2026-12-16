@@ -63,6 +63,11 @@ class ProgressProjector:
                 workflow, ProgressPhase.RECOVERING, task_id=task_id, active=False,
                 detail="源码调查预算已用完，进展已保存，可继续任务。",
             ).model_copy(update={"label": "调查已暂停，等待继续"})
+        if activity.kind == RuntimeEventKind.POLICY_BLOCKED:
+            return ProgressEvent.for_phase(
+                workflow, ProgressPhase.RECOVERING, task_id=task_id,
+                detail=str(activity.data.get("reason") or activity.summary or ""),
+            ).model_copy(update={"label": "正在调整调查方式"})
         if activity.kind != RuntimeEventKind.TOOL_STARTED:
             return None
 

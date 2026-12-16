@@ -30,6 +30,7 @@ class EventType(StrEnum):
     RUNTIME_FAILED = "runtime_failed"
     RUNTIME_INTERRUPTED = "runtime_interrupted"
     RECOVERY_REQUIRED = "recovery_required"
+    AUTO_RECOVERY_STARTED = "auto_recovery_started"
     DECISION_RECORDED = "decision_recorded"
     DECISION_REPAIRED = "decision_repaired"
     POLICY_REPAIR_REQUESTED = "policy_repair_requested"

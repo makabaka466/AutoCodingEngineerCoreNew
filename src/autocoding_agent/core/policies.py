@@ -107,8 +107,18 @@ class ExecutionPolicy:
                 (*self._READ_ONLY, *READ_ONLY_GIT_RULES, *READ_ONLY_FILE_RULES),
             )
         if mode == AgentMode.IMPLEMENT:
-            tools = (*self._READ_ONLY, "Edit", "Write")
-            return PolicyProfile(tools, tools)
+            # 实施阶段保留受控只读自检能力；Edit/Write 的路径由审批快照另行收窄。
+            tools = (*self._READ_ONLY, "Bash", "Edit", "Write")
+            return PolicyProfile(
+                tools,
+                (
+                    *self._READ_ONLY,
+                    *READ_ONLY_GIT_RULES,
+                    *READ_ONLY_FILE_RULES,
+                    "Edit",
+                    "Write",
+                ),
+            )
         if mode == AgentMode.VERIFY:
             # 获批命令由宿主运行一次，模型只读分析结果。
             return PolicyProfile(self._READ_ONLY, self._READ_ONLY)

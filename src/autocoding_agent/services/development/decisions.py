@@ -57,17 +57,42 @@ def normalize_decision(
 
 
 def close_query_budget(decision: AgentDecision) -> AgentDecision:
+    """查询预算关闭后整理已有证据；不把宿主预算不足伪装成用户缺少资料。"""
+
     if decision.status == AgentStatus.QUERY_REQUIRED:
-        decision = AgentDecision(
-            status=AgentStatus.NEEDS_INPUT,
-            message="本轮查询额度已用完，请补充现场日志或异常记录以继续调查。",
-            evidence=decision.evidence,
+        questions = (
+            list(decision.assessment.user_questions)
+            if decision.assessment is not None else []
         )
+        if questions:
+            decision = decision.model_copy(update={
+                "status": AgentStatus.NEEDS_INPUT,
+                "queries": [],
+                "message": (
+                    "本轮只读查询额度已用完，已保留已有调查证据。"
+                    "仍存在只能由你决定的业务选择："
+                    + "；".join(questions[:3])
+                ),
+            })
+            if decision.assessment is not None:
+                decision.assessment.phase = ProgressPhase.WAITING_INPUT
+        else:
+            decision = decision.model_copy(update={
+                "status": AgentStatus.COMPLETED,
+                "queries": [],
+                "message": (
+                    "本轮只读查询额度已用完，ACE 已保留已有证据并整理当前结论；"
+                    "未完成的数据核对属于系统查询限制，不代表缺少你的输入，"
+                    "证据缺口已在评估中列明。"
+                ),
+            })
+            if decision.assessment is not None:
+                decision.assessment.phase = ProgressPhase.COMPLETED
     if decision.assessment is None:
         decision.assessment = WorkflowAssessment(
             phase=ProgressPhase.ANALYZING_REQUEST,
-            reason="查询额度已耗尽，保留已有调查结果并明确证据缺口。",
-            missing=["需要补充现场证据或在下一轮继续调查。"],
+            reason="调查查询额度已达上限，保留已有证据并明确内部能力限制。",
+            missing=["受本轮只读查询额度限制，仍有事实未完成数据核对。"],
         )
     decision.assessment.result = ResultKind.PARTIAL
     return decision

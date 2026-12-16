@@ -166,6 +166,12 @@ def snapshot_approval(session: AgentSession, approval: ApprovalRequest) -> Appro
                 issues.append(f"改动项「{change.area}」{detail or '无法安全归属。'}")
                 continue
             planned[(owner, path)] = None
+        if approval.proposal is not None:
+            from autocoding_agent.services.approval.completeness import (
+                proposal_completeness_issues,
+            )
+
+            issues.extend(proposal_completeness_issues(session, approval.proposal))
 
     def _root(project_id: str | None) -> str:
         return scope.root_for_project(project_id) or scope.primary_root
@@ -256,9 +262,39 @@ def approval_changes(
 
 def approval_file_changes(session: AgentSession, snapshot: ApprovalSnapshot) -> list[str]:
     """紧邻首次实施启动前按项目重查文件，允许宿主已追加授权消息而不改签上下文。"""
+    return _changed_basis(session, snapshot, set())
+
+
+def continuation_file_changes(
+    session: AgentSession,
+    snapshot: ApprovalSnapshot,
+    report: ImplementationReport | None,
+) -> list[str]:
+    """续执行时只重查尚未完成及只读依据文件；已由本任务修改的计划文件视为预期。"""
+
+    changed_keys: set[tuple[str | None, str]] = set()
+    if report is not None:
+        for project_id, paths in report.project_changed_paths.items():
+            owner = None if project_id == "primary" else project_id
+            for path in paths:
+                changed_keys.add((owner, _norm_relative(path)))
+        if not snapshot.planned_changes:
+            for label in report.changed_paths:
+                changed_keys.add((None, _norm_relative(label)))
+    return _changed_basis(session, snapshot, changed_keys)
+
+
+def _changed_basis(
+    session: AgentSession,
+    snapshot: ApprovalSnapshot,
+    skip_keys: set[tuple[str | None, str]],
+) -> list[str]:
     scope = ProjectScope.from_session(session)
     grouped: dict[str | None, list[FileFingerprint]] = {}
     for item in snapshot.files:
+        key = (item.project_id, _norm_relative(item.path))
+        if key in skip_keys:
+            continue
         grouped.setdefault(item.project_id, []).append(item)
     changes: list[str] = []
     for project_id, items in grouped.items():
@@ -278,9 +314,11 @@ def audit_implementation(
     command_id: str,
     reported_paths: Iterable[str] = (),
     interrupted: bool = False,
+    confirmed_paths: Iterable[str] = (),
 ) -> ImplementationReport:
     """对照真实前后指纹及本命令工具记录；保留不确定副作用，供只读恢复核查。"""
     scope = ProjectScope.from_session(session)
+    confirmed = set(confirmed_paths)
     planned = {
         (item.project_id, item.path) for item in snapshot.planned_changes
     } or {(None, path) for path in snapshot.planned_paths}
@@ -338,12 +376,16 @@ def audit_implementation(
                 last_finished[key_value] = data.get("content_sha256")
     for item in operations.values():
         if not item["finished"] or item.get("is_error"):
+            if item["path"] in confirmed and item.get("key") in changed_keys:
+                # 只读恢复已核对文件内容与方案要求，确认此前的未知写入结果。
+                continue
             unverified.add(item["path"])
     # 同一文件多次正常修改只核对最后一次完成指纹，避免旧写入被误判为漂移。
     for key_value, sha256 in last_finished.items():
         new = current.get(key_value)
         if new is not None and (not sha256 or new.sha256 != sha256):
-            unverified.add(_label(*key_value))
+            if _label(*key_value) not in confirmed:
+                unverified.add(_label(*key_value))
 
     reported_only = set()
     for reference in reported_paths:
@@ -371,11 +413,18 @@ def audit_implementation(
     completed_ids = {
         project for project, paths in by_project.items() if paths
     }
-    partial = bool(interrupted or (
-        len(planned_ids) > 1
-        and (completed_ids - {"primary"}) != (planned_ids - {"primary"})
-        and bool(changed)
-    ))
+    # 运行中断与实施完成度分开：中断本身不再把“方案文件全部已修改”误判为部分完成。
+    partial = bool(
+        unchanged
+        or unverified
+        or outside
+        or reported_only
+        or (
+            len(planned_ids) > 1
+            and (completed_ids - {"primary"}) != (planned_ids - {"primary"})
+            and bool(changed)
+        )
+    )
     return ImplementationReport(
         snapshot_id=snapshot.id,
         command_id=command_id,
