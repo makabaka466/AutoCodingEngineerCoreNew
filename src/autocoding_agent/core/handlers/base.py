@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from autocoding_agent.core.policies import ExecutionPolicy
 from autocoding_agent.model.approval.snapshot import ApprovalSnapshot
@@ -36,6 +36,9 @@ class HandlerContext:
     model_override: str | None = None
     model_call_offset: int = 0
     cost_offset_usd: float = 0
+    environment: dict[str, str] = field(default_factory=dict)
+    extra_allowed_tools: tuple[str, ...] = ()
+    excluded_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,12 @@ class StateHandler:
 
     def execute(self, context: HandlerContext) -> HandlerResult:
         profile = self.policy.profile(self.mode)
+        excluded = set(context.excluded_tools)
+        tools = [tool for tool in profile.tools if tool not in excluded]
+        allowed_rules = [
+            rule for rule in (*profile.allowed_tools, *context.extra_allowed_tools)
+            if rule.split("(", 1)[0].strip() not in excluded
+        ]
         turn = RuntimeTurn(
             session_id=context.session_id,
             model_override=context.model_override,
@@ -68,14 +77,16 @@ class StateHandler:
             history=list(context.history),
             mode=self.mode,
             system_prompt=context.system_prompt,
-            tools=list(profile.tools),
-            allowed_tools=list(profile.allowed_tools),
+            tools=tools,
+            # 宿主注入的工具（如 ace-db）只追加许可规则，不放宽本阶段可用的工具种类。
+            allowed_tools=list(dict.fromkeys(allowed_rules)),
             permission_mode=profile.permission_mode,
             capability_dir=context.capability_dir,
             additional_dirs=list(context.additional_dirs),
             workspace_roots=list(context.workspace_roots),
             root_projects=dict(context.root_projects or {}),
             attachment_paths=list(context.attachment_paths),
+            environment=dict(context.environment),
         )
         result = invoke_model(
             self.runtime, turn, run_id=context.run_id, event_sink=context.runtime_event_sink,

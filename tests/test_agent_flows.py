@@ -197,6 +197,96 @@ def test_development_query_budget_returns_partial_analysis(tmp_path: Path) -> No
     assert len(outcome.query_observations) == 1
 
 
+def test_evidence_progress_counts_only_new_content(tmp_path: Path) -> None:
+    """重复读取同一内容不算进展，否则预算延长会被无限触发。"""
+    from autocoding_agent.services.development.progress import evidence_progress
+
+    runtime = ScriptedRuntime(
+        AgentDecision(status=AgentStatus.NEEDS_INPUT, message="请补充订单号"),
+    )
+    app = _app(tmp_path / "state", runtime)
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    outcome = app.start(workspace, "核对业务数据。")
+    session = app.get_session(outcome.session_id)
+
+    base = evidence_progress(session)
+    session.events.append(AgentEvent(
+        type=EventType.TOOL_FINISHED, message="read", actor="runtime",
+        data={"path": "a.py", "content_sha256": "h1", "is_error": False},
+    ))
+    after_first = evidence_progress(session)
+    assert ("a.py", "h1") in after_first
+    assert after_first > base
+
+    # 同一路径同一指纹再次读取，进展集合不增长。
+    session.events.append(AgentEvent(
+        type=EventType.TOOL_FINISHED, message="read again", actor="runtime",
+        data={"path": "a.py", "content_sha256": "h1", "is_error": False},
+    ))
+    assert evidence_progress(session) == after_first
+
+    # 文件内容变化就是新证据。
+    session.events.append(AgentEvent(
+        type=EventType.TOOL_FINISHED, message="read changed", actor="runtime",
+        data={"path": "a.py", "content_sha256": "h2", "is_error": False},
+    ))
+    assert evidence_progress(session) > after_first
+
+
+def test_development_extends_the_model_call_budget_when_evidence_advances(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """撞到模型调用上限后，若证据确有新增，应自动延长而不是暂停。"""
+    calls = {"n": 0}
+
+    def advancing_progress(_session):
+        calls["n"] += 1
+        return frozenset({(f"file{calls['n']}", "hash")})
+
+    monkeypatch.setattr(
+        "autocoding_agent.development.flow.evidence_progress", advancing_progress,
+    )
+
+    class ExtendingRuntime:
+        def __init__(self) -> None:
+            self.turns: list[RuntimeTurn] = []
+
+        def run(self, turn: RuntimeTurn) -> RuntimeResult:
+            self.turns.append(turn)
+            if len(self.turns) == 1:
+                raise RuntimePolicyBlockedError(
+                    "本轮模型调用已达上限。",
+                    policy="model_call_budget",
+                    operation="model",
+                    reason="model calls exceeded 100",
+                    retryable=False,
+                )
+            return RuntimeResult(
+                decision=AgentDecision(
+                    status=AgentStatus.NEEDS_INPUT, message="继续核对订单号。",
+                ),
+                runtime_session_id="extended-run",
+            )
+
+    runtime = ExtendingRuntime()
+    app = build_application(settings=_settings(tmp_path / "state"), runtime=runtime)
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    outcome = app.start(workspace, "调查订单状态。")
+
+    assert len(runtime.turns) == 2
+    assert outcome.status == AgentStatus.NEEDS_INPUT
+    session = app.get_session(outcome.session_id)
+    extensions = [
+        event for event in session.events
+        if event.data.get("policy") == "model_call_budget_extension"
+    ]
+    assert len(extensions) == 1
+    assert "自动延长" in runtime.turns[1].user_message
+
+
 def test_development_repairs_a_failed_read_only_query_without_pausing(tmp_path: Path) -> None:
     """单条 SQL 语法错误应回灌模型自动纠正，而不是让整条命令失败。"""
 
@@ -215,13 +305,17 @@ def test_development_repairs_a_failed_read_only_query_without_pausing(tmp_path: 
             return super().execute(query)
 
     query = DataQuery(name="workshop_val", purpose="确认车间取值。", sql="SELECT id FROM orders")
-    request = AgentDecision(status=AgentStatus.QUERY_REQUIRED, message="查车间取值。", queries=[query])
+    request = AgentDecision(
+        status=AgentStatus.QUERY_REQUIRED, message="查车间取值。", queries=[query],
+    )
     runtime = ScriptedRuntime(
         request.model_copy(deep=True), request.model_copy(deep=True),
         AgentDecision(status=AgentStatus.COMPLETED, message="已按修正后的查询确认取值。"),
     )
     database = FailingOnceDatabase()
-    app = build_application(settings=_settings(tmp_path / "state"), runtime=runtime, database=database)
+    app = build_application(
+        settings=_settings(tmp_path / "state"), runtime=runtime, database=database,
+    )
     workspace = tmp_path / "repo"
     workspace.mkdir()
 
@@ -250,7 +344,9 @@ def test_development_stops_querying_after_the_repair_budget_is_exhausted(
             raise RuntimeError("[42000] 关键字 'DISTINCT' 附近有语法错误。 (156)")
 
     query = DataQuery(name="workshop_val", purpose="确认车间取值。", sql="SELECT id FROM orders")
-    request = AgentDecision(status=AgentStatus.QUERY_REQUIRED, message="查车间取值。", queries=[query])
+    request = AgentDecision(
+        status=AgentStatus.QUERY_REQUIRED, message="查车间取值。", queries=[query],
+    )
     runtime = ScriptedRuntime(
         request.model_copy(deep=True), request.model_copy(deep=True),
         AgentDecision(status=AgentStatus.COMPLETED, message="按已有代码证据给出结论，标注缺口。"),
@@ -891,6 +987,103 @@ def test_first_turn_failure_preserves_preallocated_runtime_session(tmp_path: Pat
     assert outcome.status == AgentStatus.FAILED
     assert runtime.turn is not None and runtime.turn.new_session_id is not None
     assert session.runtime_session_id == runtime.turn.new_session_id
+
+
+def test_development_blocked_commands_auto_correct_without_pausing(
+    tmp_path: Path,
+) -> None:
+    class RecoveringCommandRuntime:
+        def __init__(self) -> None:
+            self.turns: list[RuntimeTurn] = []
+
+        def run(self, turn: RuntimeTurn) -> RuntimeResult:
+            self.turns.append(turn)
+            if len(self.turns) <= 2:
+                raise RuntimePolicyBlockedError(
+                    "ACE 拦截了一条不在只读白名单内的 Bash 命令。",
+                    policy="bounded_command",
+                    operation="Bash",
+                    reason="该命令不在本轮只读白名单内，请按当前工具清单选择命令。",
+                    retryable=True,
+                    operation_detail="ls .",
+                )
+            return RuntimeResult(
+                decision=_completed("Completed after two corrected commands."),
+                runtime_session_id=turn.session_id,
+            )
+
+    workspace = tmp_path / "repo-command-repair"
+    workspace.mkdir()
+    runtime = RecoveringCommandRuntime()
+    app = build_application(
+        settings=_settings(tmp_path / "state-command-repair"), runtime=runtime,
+    )
+
+    outcome = app.start(workspace, "Inspect the upload-log code path.")
+
+    assert outcome.status == AgentStatus.COMPLETED
+    assert len(runtime.turns) == 3
+    assert "ACE 拦截了一条不在只读白名单内的 Bash 命令" in runtime.turns[1].user_message
+    assert "ACE 拦截了一条不在只读白名单内的 Bash 命令" in runtime.turns[2].user_message
+    session = app.get_session(outcome.session_id)
+    repairs = [
+        event for event in session.events
+        if event.type == EventType.POLICY_REPAIR_REQUESTED
+        and event.data.get("policy") == "bounded_command"
+    ]
+    assert len(repairs) == 2
+    assert session.task_state != TaskState.PAUSED
+
+
+def test_development_disables_bash_after_repeated_blocked_commands(
+    tmp_path: Path,
+) -> None:
+    from autocoding_agent.core.search_policy import MAX_COMMAND_REPAIR_ROUNDS
+
+    class RepeatedlyBlockedRuntime:
+        def __init__(self) -> None:
+            self.turns: list[RuntimeTurn] = []
+
+        def run(self, turn: RuntimeTurn) -> RuntimeResult:
+            self.turns.append(turn)
+            if "Bash" in turn.tools:
+                raise RuntimePolicyBlockedError(
+                    "ACE 拦截了一条不在只读白名单内的 Bash 命令。",
+                    policy="bounded_command",
+                    operation="Bash",
+                    reason="该命令不在本轮只读白名单内，请按当前工具清单选择命令。",
+                    retryable=True,
+                    operation_detail="ls .",
+                )
+            return RuntimeResult(
+                decision=_completed("Finished with remaining read-only tools."),
+                runtime_session_id=turn.session_id,
+            )
+
+    workspace = tmp_path / "repo-command-wrapup"
+    workspace.mkdir()
+    runtime = RepeatedlyBlockedRuntime()
+    app = build_application(
+        settings=_settings(tmp_path / "state-command-wrapup"), runtime=runtime,
+    )
+
+    outcome = app.start(workspace, "Inspect the upload-log code path.")
+
+    assert outcome.status == AgentStatus.COMPLETED
+    assert len(runtime.turns) == MAX_COMMAND_REPAIR_ROUNDS + 2
+    last = runtime.turns[-1]
+    assert "Bash" not in last.tools
+    assert not any(rule.startswith("Bash(") for rule in last.allowed_tools)
+    assert "已关闭 Bash" in last.user_message
+    session = app.get_session(outcome.session_id)
+    assert session.task_state != TaskState.PAUSED
+    repair_events = [
+        event for event in session.events
+        if event.type == EventType.POLICY_REPAIR_REQUESTED
+        and event.data.get("policy") == "bounded_command"
+    ]
+    assert len(repair_events) == MAX_COMMAND_REPAIR_ROUNDS + 1
+    assert repair_events[-1].data["bash_disabled"] is True
 
 
 def test_development_inspect_retries_one_correctable_source_search_block(

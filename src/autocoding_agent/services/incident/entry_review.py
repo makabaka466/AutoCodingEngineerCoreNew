@@ -28,6 +28,7 @@ from autocoding_agent.services.investigation.entry_verification import (
     entry_verification_gaps,
 )
 from autocoding_agent.services.investigation.project_paths import session_roots
+from autocoding_agent.services.investigation.vision import verified_images
 
 # 旧任务没有结构化的历史写入目标。这两个线索只用于决定是否补问模型，不能作为原因证据。
 _WHERE_WRITTEN = re.compile(
@@ -268,13 +269,11 @@ def separate_related_pages(
                  if event.command_id == command_id and event.data.get("image_delivered")}
     if session.vision_model:
         # 复用图证时核对首次实际读图事件，不能伪造本轮 Read 或凭模型声称已看图。
-        origins = {e.id: e.data.get("image_sha256") for e in session.events
-                   if e.type == EventType.TOOL_FINISHED and e.data.get("image_delivered")}
+        proofs = verified_images(session)
         delivered = {
             number for number, image in enumerate(attachments, 1)
-            for proof in session.image_evidence
+            for proof in proofs
             if proof.attachment_id == image.id and proof.number == number
-            and proof.sha256 and origins.get(proof.read_event_id) == proof.sha256
         }
     primary = {path.replace("\\", "/").casefold() for path in decision.entry.source_paths}
     listed_paths = {p.replace("\\", "/").casefold() for p in decision.page.source_paths}

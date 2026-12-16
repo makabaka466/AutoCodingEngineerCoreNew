@@ -9,12 +9,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Iterator
+from typing import Any, Iterator
 from uuid import uuid4
 
 import autocoding_agent
 from autocoding_agent.config import Settings
-from autocoding_agent.model.incident.session import IncidentSession
 
 TOOL_NAME = "ace-db"
 TOOL_RULE = f"Bash({TOOL_NAME}:*)"
@@ -36,12 +35,14 @@ def _package_root() -> str:
     return str(Path(autocoding_agent.__file__).resolve().parent.parent)
 
 
-def _used_names(session: IncidentSession) -> list[str]:
+def _used_names(session: Any) -> list[str]:
     names = {item.query_name for item in session.query_observations}
-    names.update(item.query_name for item in session.query_evidence)
-    if session.trace is not None:
+    # query_evidence 与 trace 只存在于异常会话；开发会话没有这两个字段。
+    names.update(item.query_name for item in getattr(session, "query_evidence", []) or [])
+    trace = getattr(session, "trace", None)
+    if trace is not None:
         names.update(
-            item.reference for item in [*session.trace.evidence, *session.trace.root_evidence]
+            item.reference for item in [*trace.evidence, *trace.root_evidence]
             if item.kind == "query"
         )
     return sorted(name for name in names if name)
@@ -86,7 +87,7 @@ def _write_wrappers(
 
 @contextmanager
 def database_toolkit(
-    session: IncidentSession, settings: Settings, *, max_queries: int,
+    session: Any, settings: Settings, *, max_queries: int,
 ) -> Iterator[DatabaseToolkit | None]:
     """没有绑定数据源或额度用完时不注入工具，仍保留只读 git 能力。"""
 

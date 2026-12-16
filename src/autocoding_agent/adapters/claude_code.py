@@ -40,6 +40,7 @@ from autocoding_agent.ports.runtime import (
     RuntimeTurnTimeoutError,
 )
 from autocoding_agent.ports.structured_runtime import StructuredRuntimeResult
+from autocoding_agent.services.model_runtime.response_schema import response_schema
 
 
 class ClaudeCodeError(RuntimeError):
@@ -96,7 +97,7 @@ class ClaudeCodeModelCallBudgetError(ClaudeCodeError, RuntimePolicyBlockedError)
             f"{reached}，已保存当前进展。"
             "可点击继续任务，先核对已有证据，再处理未解决的问题；无需重复提供上下文。",
             policy="model_call_budget",
-            operation="model",
+            operation="model_cost" if cost else "model",
             reason="model cost budget exhausted" if cost else f"model calls exceeded {limit}",
             retryable=False,
         )
@@ -380,7 +381,7 @@ class ClaudeCodeRuntime:
             hard_limit=self.settings.agent_search_hard_limit,
             extension=self.settings.agent_search_extension,
         )
-        command_guard = BashCommandGuard(turn.allowed_tools)
+        command_guard = BashCommandGuard(turn.allowed_tools, workspace_roots=workspace_roots)
         try:
             if isinstance(getattr(process, "pid", None), int):
                 event_sink(RuntimeActivity(
@@ -859,14 +860,9 @@ class ClaudeCodeRuntime:
         if budget is not None and turn.cost_offset_usd >= budget:
             raise ClaudeCodeModelCallBudgetError(limit, cost=True)
         allowed_tools = _vision_read_rules(turn) if turn.vision_only else turn.allowed_tools
-        contract = response_model.model_json_schema()
-        # 新模型调用必须返回小结，持久化模型仍允许读取没有该字段的历史任务。
-        summary = contract.get("properties", {}).get("call_summary", {})
-        reference = {"$ref": "#/$defs/CallSummary"}
-        if reference in summary.get("anyOf", []):
-            contract["properties"]["call_summary"] = reference
-            contract.setdefault("required", []).append("call_summary")
-        schema = json.dumps(contract, ensure_ascii=False, separators=(",", ":"))
+        schema = response_schema(
+            response_model, turn.mode, compact=self.settings.compact_phase_prompts,
+        )
         command = [
             self.settings.claude_command,
             "-p",
@@ -1047,6 +1043,9 @@ class ClaudeCodeRuntime:
 def _turn_environment(turn: RuntimeTurn) -> dict[str, str]:
     """模型选择只影响当前子进程，保留调用方配置的服务地址与凭据。"""
     env = {**os.environ, **turn.environment}
+    if env.get("ANTHROPIC_AUTH_TOKEN"):
+        # 与设置页的探测保持一致，避免向当前服务同时传递另一套旧凭据。
+        env.pop("ANTHROPIC_API_KEY", None)
     if turn.model_override:
         env["ANTHROPIC_MODEL"] = turn.model_override
     if turn.vision_only:

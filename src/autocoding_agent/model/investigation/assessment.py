@@ -58,6 +58,24 @@ class WorkflowEvidence(BaseModel):
 AnalysisText = Annotated[str, Field(max_length=240)]
 
 
+class RequirementItem(BaseModel):
+    """拆分后的单个需求项；用于让用户一次确认完整理解。"""
+
+    requirement: AnalysisText = Field(description="该需求项要实现的行为或结果，简短一段。")
+    scope: list[AnalysisText] = Field(
+        default_factory=list, max_length=5,
+        description="涉及的页面、接口、文件或项目。",
+    )
+    acceptance: list[AnalysisText] = Field(
+        default_factory=list, max_length=5,
+        description="该需求项可观察的验收条件。",
+    )
+    open_questions: list[AnalysisText] = Field(
+        default_factory=list, max_length=3,
+        description="该需求项仍需用户确认的业务点；已明确则留空。",
+    )
+
+
 class CallSummary(BaseModel):
     """一次模型调用可公开核对的工作摘要。"""
     checked: str = Field(min_length=1, max_length=240, description="本次检查对象或沿用证据。")
@@ -91,6 +109,17 @@ class TaskAnalysis(BaseModel):
 
     goal: AnalysisText = Field(description="用户本次要解决的问题或开发目标。")
     expected: AnalysisText = Field(default="", description="期望行为；未明确时不自行虚构业务规则。")
+    requirements: list[RequirementItem] = Field(
+        default_factory=list, max_length=6,
+        description="拆分后的编号需求项；多页面、跨项目或多步骤任务逐项列出行为、目标和验收。",
+    )
+    requires_confirmation: bool = Field(
+        default=False,
+        description=(
+            "只有实质歧义需要用户确认整体需求理解时设为 true。"
+            "明确的多项、跨页面或跨项目需求可直接提交方案审批。"
+        ),
+    )
     scope: list[AnalysisText] = Field(default_factory=list, max_length=5,
                                     description="涉及的入口、事件和字段范围。")
     constraints: list[AnalysisText] = Field(default_factory=list, max_length=5,
@@ -115,6 +144,16 @@ class TaskAnalysis(BaseModel):
             return "\n".join(lines)
         if self.expected:
             lines.append("期望行为：" + self.expected)
+        if self.requirements:
+            lines.append("需求拆分：")
+            for index, item in enumerate(self.requirements, 1):
+                lines.append(f"{index}. {item.requirement}")
+                if item.scope:
+                    lines.append("   涉及：" + "；".join(item.scope))
+                if item.acceptance:
+                    lines.append("   验收：" + "；".join(item.acceptance))
+                if item.open_questions:
+                    lines.append("   待确认：" + "；".join(item.open_questions))
         for label, values in (("范围", self.scope), ("约束/排除", self.constraints),
                               ("验收条件", self.acceptance)):
             if values:

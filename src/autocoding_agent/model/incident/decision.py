@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from autocoding_agent.model.common import NonEmptyText
+from autocoding_agent.model.common import DecisionMessageText, NonEmptyText
 from autocoding_agent.model.database.query import DataQuery
 from autocoding_agent.model.database.repair import DataRepairPlan
 from autocoding_agent.model.incident.findings import IncidentFinding, LocatedPage, ScreenshotClue
@@ -63,7 +63,7 @@ class IncidentContinuationDecision(BaseModel):
         ),
     )
     completion_kind: IncidentCompletionKind = IncidentCompletionKind.DIAGNOSIS
-    message: NonEmptyText
+    message: DecisionMessageText
     diagnosis: NonEmptyText | None = None
     recommended_actions: list[NonEmptyText] = Field(default_factory=list)
     confidence: float | None = Field(default=None, ge=0, le=1)
@@ -122,11 +122,12 @@ class IncidentDecision(BaseModel):
             "Use diagnosis when the user asks why an incident happened or how to solve it."
         ),
     )
-    message: NonEmptyText = Field(
+    message: DecisionMessageText = Field(
         description=(
             "Concise user-facing summary. For completed diagnosis decisions, state the final "
             "conclusion in one sentence and put the causal explanation in diagnosis. For "
-            "page_location, summarize only the verified page and source location."
+            "page_location, summarize only the verified page and source location. Do not repeat "
+            "structured details already shown separately; keep essential risks and limits."
         )
     )
     question: NonEmptyText | None = None
@@ -151,6 +152,13 @@ class IncidentDecision(BaseModel):
         ),
     )
     queries: list[DataQuery] = Field(default_factory=list, max_length=5)
+    options: list[NonEmptyText] = Field(
+        default_factory=list, max_length=3,
+        description=(
+            "仅在 needs_input 时使用：2-3 个可直接采纳的互斥答复，供用户点选；"
+            "界面另提供自由输入框，不要把「其他」写进列表。"
+        ),
+    )
     diagnosis: NonEmptyText | None = Field(
         default=None,
         description=(
@@ -181,6 +189,8 @@ class IncidentDecision(BaseModel):
             raise ValueError("每轮目录请求必须单独执行，不能批量混入其它查询")
         if self.status == IncidentStatus.NEEDS_INPUT and self.question is None:
             raise ValueError("question is required when status is needs_input")
+        if self.status != IncidentStatus.NEEDS_INPUT and self.options:
+            raise ValueError("options are only valid when status is needs_input")
         if self.status == IncidentStatus.QUERY_REQUIRED:
             if not self.queries:
                 raise ValueError("queries are required when status is query_required")

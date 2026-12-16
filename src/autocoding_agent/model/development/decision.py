@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from autocoding_agent.model.approval.proposal import ApprovalRequest
 from autocoding_agent.model.audit.decision import RiskLevel
+from autocoding_agent.model.common import DecisionMessageText, NonEmptyText
 from autocoding_agent.model.database.query import DataQuery
 from autocoding_agent.model.database.repair import DataRepairPlan
 from autocoding_agent.model.investigation.assessment import CallSummary, WorkflowAssessment
@@ -61,7 +62,19 @@ class AgentDecision(BaseModel):
     assessment: WorkflowAssessment | None = Field(
         default=None, description="阶段推进依据、证据出处与本轮结果等级；None 兼容历史会话。"
     )
-    message: str
+    message: DecisionMessageText = Field(
+        description=(
+            "面向用户的简洁结论或下一步，建议 2-4 条要点；不要重复 proposal、assessment "
+            "或证据中已展示的细节，完整信息保留在结构化字段里。"
+        ),
+    )
+    options: list[NonEmptyText] = Field(
+        default_factory=list, max_length=3,
+        description=(
+            "仅在 needs_input 时使用：2-3 个可直接采纳的互斥答复，供用户点选；"
+            "界面另提供自由输入框，不要把「其他」写进列表。"
+        ),
+    )
     reason: str | None = None
     alternatives: list[str] = Field(default_factory=list)
     confidence: float | None = Field(default=None, ge=0, le=1)
@@ -84,6 +97,8 @@ class AgentDecision(BaseModel):
             raise ValueError("approval is required when status is approval_required")
         if self.status != AgentStatus.APPROVAL_REQUIRED and self.approval is not None:
             raise ValueError("approval is only valid when status is approval_required")
+        if self.status != AgentStatus.NEEDS_INPUT and self.options:
+            raise ValueError("options are only valid when status is needs_input")
         if self.status == AgentStatus.QUERY_REQUIRED and not self.queries:
             raise ValueError("queries are required when status is query_required")
         if self.status != AgentStatus.QUERY_REQUIRED and self.queries:

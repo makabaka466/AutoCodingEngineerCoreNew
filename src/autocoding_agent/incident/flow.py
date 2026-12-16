@@ -17,12 +17,16 @@ from autocoding_agent.adapters.execution_scheduler import (
 )
 from autocoding_agent.config import get_settings
 from autocoding_agent.core.artifacts.recorder import ArtifactRecorder
-from autocoding_agent.core.command_policy import command_policy_repair_prompt
+from autocoding_agent.core.command_policy import (
+    command_policy_repair_prompt,
+    command_policy_wrapup_prompt,
+)
 from autocoding_agent.core.decision_policy import (
     decision_pause_message,
     decision_repair_prompt,
 )
 from autocoding_agent.core.search_policy import (
+    MAX_COMMAND_REPAIR_ROUNDS,
     MAX_REPAIR_ROUNDS_PER_RUN,
     MAX_SEARCH_REPAIR_ROUNDS,
     search_policy_pause_message,
@@ -109,6 +113,7 @@ from autocoding_agent.services.incident.report import (
 from autocoding_agent.services.incident.session_brief import (
     image_evidence_brief,
     incident_round_brief,
+    recovered_query_brief,
 )
 from autocoding_agent.services.incident.tracing import (
     MAX_TRACE_MODEL_FOLLOWUPS,
@@ -142,6 +147,8 @@ from autocoding_agent.services.investigation.path_resolution import (
     validate_user_source_paths,
 )
 from autocoding_agent.services.investigation.project_paths import session_roots
+from autocoding_agent.services.investigation.project_scope import update_preferred_projects
+from autocoding_agent.services.investigation.vision import VisionInvestigation
 from autocoding_agent.services.knowledge.business_flow import business_flow_context
 from autocoding_agent.services.knowledge.hermes_consultation import (
     HermesConsultationCoordinator,
@@ -352,7 +359,7 @@ class IncidentEngine:
         ] if root_projects else []
         validated_attachments = validate_attachments(attachments or [])
         session = IncidentSession(
-            reasoning_model=self.model,
+            reasoning_model=self.model if self.model != "unknown" else "",
             vision_model=self.vision_model,
             trace_contract_version=getattr(self.runtime, "incident_trace_version", 0),
             entry_contract_version=getattr(self.runtime, "investigation_entry_version", 0),
@@ -444,6 +451,21 @@ class IncidentEngine:
             progress_sink,
             continuation_context=(continuation_context if not attachments else None),
         )
+
+    @exclusive_task
+    def update_project_scope(
+        self,
+        session_id: str,
+        preferred_project_ids: list[str],
+    ) -> IncidentOutcome:
+        """对话中调整区域优先项目；不放宽只读根目录或区域外扩展权限。"""
+        session = self.sessions.load(session_id)
+        if any(run.status == RunStatus.STARTED for run in session.runs):
+            raise ValueError("任务正在执行，结束后再调整项目选择。")
+        if update_preferred_projects(session, preferred_project_ids):
+            session.updated_at = utc_now()
+            self.sessions.save(session)
+        return self._to_outcome(session)
 
     # 部分旧调用者通过引擎归档上一轮解决方案。
     _reopen_completed_cycle = staticmethod(reopen_completed_cycle)
@@ -575,7 +597,8 @@ class IncidentEngine:
             role=MessageRole.ASSISTANT, content=format_incident_summary(decision, session=session),
         ))
         self._transition_for_decision(session, decision, command.id)
-        record_outcome(session, decision, self.capabilities, self.model, command.id, progress_sink)
+        record_outcome(session, decision, self.capabilities, session.reasoning_model or self.model,
+                       command.id, progress_sink)
         complete_command(session, command)
         self.sessions.save(session)
         self._emit_outcome_progress(session, progress_sink)
@@ -867,12 +890,24 @@ class IncidentEngine:
                 external_message = "\n".join(filter(None, (unread, external_message)))
         # pending_message 是下一次模型调用的输入；后续可替换为查询结果或纠错提示。
         images = [item for item in attachments if item.kind == "image"]
+        vision = VisionInvestigation(
+            session, self.runtime, self.runtime_lifecycle, command.id, progress_sink,
+        )
+        if session.vision_model:
+            attachments = [item for item in attachments if item.kind != "image"]
         try:
+            vision.prepare(images)
             pending_message = message_with_attachments(user_message, attachments)
+            pending_message += vision.brief(images)
+        except RuntimeInterruptedError:
+            return self._pause_at_boundary(session, command)
+        except RuntimePolicyBlockedError as exc:
+            return self._pause_at_boundary(session, command, budget=True, message=str(exc))
         except IncidentAttachmentError as exc:
             return self._fail(session, str(exc), command)
         if command.type == AgentCommandType.RESUME_TASK:
             pending_message += recovery_context(session, incident=True)
+            pending_message += recovered_query_brief(session)
         if session.trace and not session.trace.root_cause:
             if command.type != AgentCommandType.RESUME_TASK:
                 pending_message += (
@@ -906,6 +941,8 @@ class IncidentEngine:
         # 这些计数和标记限制本条用户命令内的咨询、纠错和总结机会。
         hermes_skill_rounds = 0
         repair_rounds: dict[str, int] = {}
+        command_repair_rounds = 0
+        bash_disabled = False
         page_correction_used = False
         entry_repair_used = False
         data_fact_reviewed = False
@@ -918,7 +955,9 @@ class IncidentEngine:
         budget_closure_requested = False
         first_investigation_turn = True
         catalog_checked = False
+        pending_review = None
         model_turns = IncidentModelTurns(
+            vision=vision,
             runtime=self.runtime, sessions=self.sessions, database_access=self.database_access,
             capabilities=self.capabilities, hermes=self.hermes,
             runtime_lifecycle=self.runtime_lifecycle, stop_requested=self._stop_requested,
@@ -942,6 +981,15 @@ class IncidentEngine:
             self.sessions.save(session)
             # 上一轮查询证据已随会话落盘，此时才允许删除临时审计文件。
             self._cleanup_db_audits(session)
+            # 先结束提出复核的推理调用，再启动独立识图。复核中断不会改写上一个调用的终态。
+            if pending_review is not None:
+                try:
+                    pending_message = vision.review(pending_review)
+                except RuntimeInterruptedError:
+                    return self._pause_at_boundary(session, command)
+                except RuntimePolicyBlockedError as exc:
+                    return self._pause_at_boundary(session, command, budget=True, message=str(exc))
+                pending_review = None
             if continuation_context is None and not catalog_checked:
                 catalog_checked = True
                 try:
@@ -962,7 +1010,7 @@ class IncidentEngine:
                     ProgressWorkflow.INCIDENT,
                     (
                         ProgressPhase.ANALYZING_IMAGE
-                        if images
+                        if images and not session.vision_model
                         else ProgressPhase.ANALYZING_REQUEST
                     ),
                     task_id=session.id,
@@ -993,9 +1041,11 @@ class IncidentEngine:
                         )
                         if previous_context:
                             # 新周期不复用上一轮完整工具历史；用完成摘要重建上下文。
-                            # 图片证据单独列出路径，新会话需要时重新 Read 原图。
+                            # 独立识图只传已有图证，旧版会话仍按路径复读。
                             pending_message = (
-                                image_evidence_brief(session)
+                                image_evidence_brief(
+                                    session, reuse_previous=route.reuse_verified_page,
+                                )
                                 + "<previous_cycle_summary>\n" + previous_context
                                 + "\n</previous_cycle_summary>\n\n" + pending_message
                             )
@@ -1021,11 +1071,23 @@ class IncidentEngine:
                         run,
                         command.id,
                         progress_sink,
-                        [item.path for item in images],
+                        [] if session.vision_model else [item.path for item in images],
                         allow_compact=not first_investigation_turn,
+                        query_budget_closed=budget_closure_requested,
+                        bash_disabled=bash_disabled,
                     )
                     first_investigation_turn = False
-                    image_decision = decision.model_copy(deep=True)
+                    if not session.vision_model:
+                        image_decision = decision.model_copy(deep=True)
+                    if vision.wants_review(decision):
+                        self.runtime_lifecycle.finish(
+                            session, run, status=RunStatus.COMPLETED, reason=None,
+                            runtime_session_id=session.runtime_session_id, command_id=command.id,
+                            call_summary=decision.call_summary, usage=usage,
+                        )
+                        session.last_usage = merge_usage(session.last_usage, usage)
+                        pending_review = decision.image_review
+                        continue
                     decision, page_repaired = restore_verified_page(session, decision)
                 call_summary, model_message = decision.call_summary, decision.message
                 claim = (public_write_claim(session, decision)
@@ -1044,7 +1106,7 @@ class IncidentEngine:
                                  "继续调查时请沿原数据对象完成原因诊断。" + WRITE_EVIDENCE_GAP)
                     self.runtime_lifecycle.finish(
                         session, run, status=RunStatus.COMPLETED, reason=None,
-                        command_id=command.id, model_message=scope_gap,
+                        command_id=command.id, model_message=scope_gap, usage=usage,
                         runtime_session_id=run.runtime_session_id or session.runtime_session_id,
                     )
                     session.last_usage = merge_usage(session.last_usage, usage)
@@ -1091,7 +1153,7 @@ class IncidentEngine:
                     reason=str(exc),
                     command_id=command.id,
                 )
-                if exc.policy == "model_call_budget":
+                if exc.policy == "model_call_budget" and exc.operation != "model_cost":
                     progress = trace_progress(session)
                     runtime_settings = getattr(self.runtime, "settings", None) or get_settings()
                     extension_limit = getattr(
@@ -1103,6 +1165,7 @@ class IncidentEngine:
                         and progress and progress != previous_trace_progress
                     ):
                         model_budget_extensions += 1
+                        vision.calls = 0  # 仅延长次数，费用继续累计。
                         previous_trace_progress = progress
                         session.events.append(
                             AgentEvent(
@@ -1135,30 +1198,80 @@ class IncidentEngine:
                                  "继续时无需重复提供页面路径。"
                         ),
                     )
+                if exc.policy == "bounded_command":
+                    # 被拦截的命令未执行，属于可自动纠正的工具错误，不能暂停整轮调查。
+                    if bash_disabled:
+                        return self._pause_at_boundary(
+                            session, command,
+                            message=(
+                                "ACE 本轮已关闭 Bash，但调查仍请求被拦截的命令，已保存调查进展。"
+                            ),
+                        )
+                    if exc.retryable and command_repair_rounds < MAX_COMMAND_REPAIR_ROUNDS:
+                        command_repair_rounds += 1
+                        event_message = (
+                            "Requested one bounded correction after a blocked Bash command."
+                        )
+                        agent_note = (
+                            "ACE 拦截了一条不在只读白名单内的命令，未采纳该次结果；"
+                            "正在自动要求 Agent 改用允许的只读命令。"
+                        )
+                        pending_message = command_policy_repair_prompt(
+                            exc.reason, exc.operation_detail
+                        )
+                        bash_disabled_now = False
+                    else:
+                        bash_disabled = True
+                        event_message = (
+                            "Disabled Bash after repeated blocked commands; continuing to a "
+                            "structured decision."
+                        )
+                        agent_note = (
+                            "ACE 多次拦截白名单外 Bash 命令，本轮后续已关闭 Bash 工具；"
+                            "正在要求 Agent 仅基于已有证据给出决策或向用户确认缺失信息。"
+                        )
+                        pending_message = command_policy_wrapup_prompt(
+                            exc.reason, exc.operation_detail
+                        )
+                        bash_disabled_now = True
+                    session.events.append(
+                        AgentEvent(
+                            type=EventType.POLICY_REPAIR_REQUESTED,
+                            message=event_message,
+                            actor="host",
+                            command_id=command.id,
+                            correlation_id=run.id,
+                            data={
+                                "policy": exc.policy,
+                                "operation": exc.operation,
+                                "reason": exc.reason,
+                                "repair_round": command_repair_rounds + (
+                                    1 if bash_disabled_now else 0
+                                ),
+                                "bash_disabled": bash_disabled_now,
+                                "workflow": "incident",
+                            },
+                        )
+                    )
+                    session.messages.append(
+                        ChatMessage(role=MessageRole.SYSTEM, content=agent_note)
+                    )
+                    session.updated_at = utc_now()
+                    self.sessions.save(session)
+                    continue
                 policy_rounds = repair_rounds.get(exc.policy, 0)
                 if (
                     not exc.retryable
                     or policy_rounds >= MAX_SEARCH_REPAIR_ROUNDS
                     or sum(repair_rounds.values()) >= MAX_REPAIR_ROUNDS_PER_RUN
                 ):
-                    if exc.policy == "bounded_command":
-                        pause = "ACE 拦截了一条不在只读白名单内的命令，已保存调查进展。"
-                    elif exc.policy == "invalid_decision":
+                    if exc.policy == "invalid_decision":
                         pause = decision_pause_message(exc.reason)
                     else:
                         pause = search_policy_pause_message(exc.operation, exc.reason)
                     return self._pause_at_boundary(session, command, message=pause)
                 repair_rounds[exc.policy] = policy_rounds + 1
-                if exc.policy == "bounded_command":
-                    event_message = "Requested one bounded correction after a blocked Bash command."
-                    agent_note = (
-                        "ACE 拦截了一条不在只读白名单内的命令，未采纳该次结果；"
-                        "正在自动要求 Agent 改用允许的只读命令。"
-                    )
-                    pending_message = command_policy_repair_prompt(
-                        exc.reason, exc.operation_detail
-                    )
-                elif exc.policy == "invalid_decision":
+                if exc.policy == "invalid_decision":
                     event_message = (
                         "Requested one correction after an invalid structured decision."
                     )
@@ -1221,6 +1334,8 @@ class IncidentEngine:
             # 一个通过校验的 Runtime 决策表示上一次纠错链已经结束；后续独立模型轮次
             # 可以重新获得一次有界纠正机会。
             repair_rounds = {}
+            command_repair_rounds = 0
+            bash_disabled = False
             if (decision.assessment is None and not assessment_repair_used
                     and getattr(self.runtime, "incident_assessment_version", 0) >= 1
                     and decision.status == IncidentStatus.COMPLETED
@@ -1230,6 +1345,7 @@ class IncidentEngine:
                 self.runtime_lifecycle.finish(
                     session, run, status=RunStatus.COMPLETED, reason=None,
                     command_id=command.id, model_message="诊断结论正在补齐证据依据。",
+                    usage=usage,
                     runtime_session_id=run.runtime_session_id or session.runtime_session_id,
                 )
                 session.last_usage = merge_usage(session.last_usage, usage)
@@ -1323,7 +1439,7 @@ class IncidentEngine:
                 reason=None,
                 command_id=command.id,
                 runtime_session_id=run.runtime_session_id or session.runtime_session_id,
-                call_summary=call_summary, model_message=model_message,
+                call_summary=call_summary, model_message=model_message, usage=usage,
             )
 
             # 汇总模型用量和决定摘要；Run 完成不代表整个调查已经结束。
@@ -1617,7 +1733,8 @@ class IncidentEngine:
             # 查询决策则进入受保护的只读 SQL 分支。
             if decision.status != IncidentStatus.QUERY_REQUIRED:
                 record_outcome(
-                    session, decision, self.capabilities, self.model, command.id, progress_sink,
+                    session, decision, self.capabilities, session.reasoning_model or self.model,
+                    command.id, progress_sink,
                 )
                 # 保存命令回执和最终快照，结束本次输入并返回界面结果。
                 complete_command(session, command)
@@ -1628,6 +1745,7 @@ class IncidentEngine:
                 self._emit_outcome_progress(session, progress_sink)
                 return self._to_outcome(session)
 
+            event_start = len(session.events)
             try:
                 pending_message, budget_closure_requested = queries.run(
                     session, decision, command, progress_sink,
@@ -1637,10 +1755,21 @@ class IncidentEngine:
             except QueryStageError as exc:
                 return self._fail(session, str(exc), command)
             # 查询结果已经回灌到 pending_message；下一轮换新会话，避免把本周期
-            # 之前的完整工具历史再次读入。brief 保留入口、trace、查询元数据、样本和图片路径。
+            # 之前的完整工具历史再次读入。brief 保留入口、trace、查询元数据、样本和图证。
             session.runtime_session_id = None
+            # 只排除这次计划实际回传的成功批次（含部分成功）。失败和额度耗尽时不推测。
+            delivered_event_id = next((
+                event.id for event in session.events[event_start:]
+                if event.type == EventType.DATABASE_QUERIES_EXECUTED
+                and event.actor == "host" and event.command_id == command.id
+            ), None)
             pending_message = incident_round_brief(
-                session, reason="query round completed",
+                session, reason="query round completed", allow_review=not vision.reviewed,
+                delivered_event_id=delivered_event_id, assessment=decision.assessment,
+                latest_input=(
+                    external_message if command.type != AgentCommandType.CREATE_TASK else ""
+                ),
+                image_ids={image.id for image in images},
             ) + pending_message
 
     def _transition_for_decision(

@@ -15,30 +15,19 @@ from autocoding_agent.services.investigation.project_scope import (
     ProjectScope,
 )
 
-ENTRY_RULES = """## Investigation entry
-Return entry for source/data investigation: page, api, background, code, data or unknown.
-Use code for an identified source module or function, including one without a page or API.
-Use candidate until the user's description/images and current routing/source/data evidence agree.
-A similar name, matching error, file existence or successful Read alone never proves identity.
-Explain identity in reason and cite real operations in evidence. Host verifies provenance only.
-source_paths identifies the entry; keep unrelated dependency files out. Missing host evidence
-is ACE's verification work, not missing user intent. Ask a concrete question only for user facts.
-Use selected project's pinned navigation.md for locating; read development/incident knowledge
-only as relevant. Knowledge/examples cannot invent user intent. Do not request a page for an API,
-stack trace, job or identified data object. Unknown intent needs one discriminating question.
-For supplied source paths, Read and verify directly; no menu lookup is required. If source and
-user description agree, no screenshot is required. Ask only about a specific unresolved mismatch.
-Otherwise page clues use configured catalogs: query_kind=menu_catalog (omit sql).
-Compare all candidates with user/images, then Read source; cached/incomplete catalogs are clues,
-not identity or cause evidence. Refresh stale mappings. Non-page entries skip menu catalogs.
-Search exact clues first, then a justified subtree; each expansion must close a named gap.
-Distinctive clues can be searched across the workspace with bounded output. Stop repeated
-searches without new evidence. Candidate alternatives must remain visibly unconfirmed.
-Set entry.state=excluded when user denies it or evidence disproves it; explain why. Old diagnosis
-and proposal then become stale. Never silently revive an excluded entry. Reconsider only with new
-facts resolving its rejection,
-reconsider_excluded=true, an explanation and fresh operation references.
-Data-only results must not claim a confirmed code cause. No private reasoning or raw business rows.
+ENTRY_CORE_RULES = """## Investigation entry
+Choose entry (page/api/background/code/data/unknown) from the strongest clue. Read supplied paths
+directly. No menu or screenshot is needed for a matching file. Never require a page for an API,
+job, method, stack or data object. Use the project's navigation.md as relevant.
+Keep candidate until user clues and actual source/routing/data agree. Names or a Read alone are
+insufficient. Cite operations, project and entry source_paths, excluding unrelated dependencies.
+Data alone cannot confirm a code cause. If contradicted, mark excluded, explain and drop dependent
+conclusions. Revisit only with reconsider_excluded=true and fresh evidence resolving the conflict.
+"""
+
+ENTRY_RULES = ENTRY_CORE_RULES + """Only for unresolved pages, compare configured menu candidates
+(query_kind=menu_catalog, omit sql) with clues/images, then Read source. Refresh stale mappings.
+Menus alone cannot prove identity or cause. If unavailable, investigate via other evidence.
 """
 
 

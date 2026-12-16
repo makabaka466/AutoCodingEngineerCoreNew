@@ -1178,6 +1178,67 @@ def test_incident_flow_retries_one_correctable_source_search_policy_block(
     assert any("正在自动要求 Agent 缩小范围" in item.content for item in saved.messages)
 
 
+def test_incident_blocked_commands_continue_and_disable_bash_at_cap(
+    tmp_path: Path,
+) -> None:
+    from autocoding_agent.core.search_policy import MAX_COMMAND_REPAIR_ROUNDS
+
+    class RepeatedlyBlockedRuntime:
+        def __init__(self) -> None:
+            self.turns: list[RuntimeTurn] = []
+
+        def run_structured(
+            self,
+            turn: RuntimeTurn,
+            response_model: type[IncidentDecision],
+        ) -> StructuredRuntimeResult[IncidentDecision]:
+            assert response_model is IncidentDecision
+            self.turns.append(turn)
+            if "Bash" in turn.tools:
+                raise RuntimePolicyBlockedError(
+                    "ACE 拦截了一条不在只读白名单内的 Bash 命令。",
+                    policy="bounded_command",
+                    operation="Bash",
+                    reason="该命令不在本轮只读白名单内，请按当前工具清单选择命令。",
+                    retryable=True,
+                    operation_detail="ls .",
+                )
+            return StructuredRuntimeResult(
+                output=IncidentDecision(
+                    status=IncidentStatus.COMPLETED,
+                    message="Diagnosis complete with remaining read-only tools.",
+                    page=_page(),
+                    diagnosis="The verified code path explains the missing log.",
+                ),
+                runtime_session_id=turn.session_id,
+                usage=AgentUsage(input_tokens=10, output_tokens=5, turns=1),
+            )
+
+    workspace = tmp_path / "workspace-command-repair"
+    workspace.mkdir()
+    runtime = RepeatedlyBlockedRuntime()
+    store = JsonIncidentStore(tmp_path / "data-command-repair")
+    engine = IncidentEngine(runtime, store, None)
+
+    outcome = engine.start(workspace, "The upload page does not save a log")
+
+    assert outcome.status == IncidentStatus.COMPLETED
+    assert len(runtime.turns) == MAX_COMMAND_REPAIR_ROUNDS + 2
+    last = runtime.turns[-1]
+    assert "Bash" not in last.tools
+    assert not any(rule.startswith("Bash(") for rule in last.allowed_tools)
+    assert "已关闭 Bash" in last.user_message
+    saved = store.load(outcome.session_id)
+    assert saved.task_state != TaskState.PAUSED
+    repair_events = [
+        event for event in saved.events
+        if event.type == EventType.POLICY_REPAIR_REQUESTED
+        and event.data.get("policy") == "bounded_command"
+    ]
+    assert len(repair_events) == MAX_COMMAND_REPAIR_ROUNDS + 1
+    assert repair_events[-1].data["bash_disabled"] is True
+
+
 def test_incident_flow_retries_one_correctable_invalid_decision(tmp_path: Path) -> None:
     from autocoding_agent.adapters.claude_code import ClaudeCodeInvalidDecisionError
 

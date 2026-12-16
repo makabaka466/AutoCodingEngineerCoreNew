@@ -11,7 +11,11 @@ from autocoding_agent.services.investigation.assessment import (
     evidence_catalog,
     task_analysis_context,
 )
-from autocoding_agent.services.investigation.entry_verification import ENTRY_RULES, entry_text
+from autocoding_agent.services.investigation.entry_verification import (
+    ENTRY_CORE_RULES,
+    ENTRY_RULES,
+    entry_text,
+)
 from autocoding_agent.skills import SkillRegistry
 
 
@@ -62,23 +66,23 @@ def clarification_reply(
 def build_phase_prompt(
     session: AgentSession, mode: AgentMode, skills: SkillRegistry,
     readable_capability_dir: str | None, database_context: str,
-    hermes_catalog: str, knowledge_context: str,
+    hermes_catalog: str, knowledge_context: str, *, database_available: bool = True,
 ) -> str:
-    return (
-        ENTRY_RULES + "\n" + entry_text(session.investigation_entry) + "\n"
-        + skills.build_system_prompt(
-            mode,
-            readable_capability_dir,
-            database_context,
-            session.project,
-            hermes_catalog,
-        )
-        + evidence_catalog(session)
-        + task_analysis_context(session)
-        + (
-            f"\n\n<retrieved_knowledge>\n{knowledge_context}\n"
-            "</retrieved_knowledge>"
-            if knowledge_context
-            else ""
-        )
+    prompt = skills.build_system_prompt(
+        mode, readable_capability_dir, database_context, session.project, hermes_catalog,
     )
+    if skills.compact_phase_prompts and mode != AgentMode.INSPECT:
+        # 已批方案和本次验证输出由宿主单独发送，不把历史查询、旧检查当成此次验证。
+        return prompt + task_analysis_context(session, execution=True)
+
+    entry = session.investigation_entry
+    page_rules = (
+        not skills.compact_phase_prompts or not entry or entry.state == "excluded"
+        or entry.kind == "unknown" or (entry.kind == "page" and entry.state != "confirmed")
+    )
+    prompt += ENTRY_RULES if page_rules and database_available else ENTRY_CORE_RULES
+    if entry:
+        prompt += entry_text(entry) + "\n"
+    if knowledge_context:
+        prompt += f"\n<retrieved_knowledge>\n{knowledge_context}\n</retrieved_knowledge>\n"
+    return prompt + task_analysis_context(session) + evidence_catalog(session)

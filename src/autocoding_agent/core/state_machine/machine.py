@@ -83,6 +83,7 @@ _TRANSITIONS: Mapping[TaskState, frozenset[TaskState]] = {
         {
             TaskState.WAITING_INPUT,
             TaskState.WAITING_MODIFY_APPROVAL,
+            TaskState.WAITING_VERIFY_APPROVAL,
             TaskState.REPLANNING,
             TaskState.PAUSED,
             TaskState.RECOVERY_REQUIRED,

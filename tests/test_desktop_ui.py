@@ -223,6 +223,21 @@ class FakeApplication:
             message="继续处理",
         )
 
+    def update_project_scope(
+        self,
+        session_id: str,
+        preferred_project_ids: list[str],
+    ) -> AgentOutcome:
+        self.calls.append(("update_project_scope", session_id, *preferred_project_ids))
+        session = self.sessions[session_id]
+        session.preferred_project_ids = list(preferred_project_ids)
+        return AgentOutcome(
+            session_id=session.id,
+            workspace=session.workspace,
+            status=session.status or AgentStatus.NEEDS_INPUT,
+            message="项目范围已更新",
+        )
+
     def approve(
         self,
         session_id: str,
@@ -352,6 +367,21 @@ class FakeIncidentApplication:
             workspace=session.workspace,
             status=IncidentStatus.NEEDS_INPUT,
             message="继续诊断",
+        )
+
+    def update_project_scope(
+        self,
+        session_id: str,
+        preferred_project_ids: list[str],
+    ) -> IncidentOutcome:
+        self.calls.append(("update_project_scope", session_id, *preferred_project_ids))
+        session = self.sessions[session_id]
+        session.preferred_project_ids = list(preferred_project_ids)
+        return IncidentOutcome(
+            session_id=session.id,
+            workspace=session.workspace,
+            status=session.status or IncidentStatus.NEEDS_INPUT,
+            message="项目范围已更新",
         )
 
     def resume(
@@ -1800,6 +1830,99 @@ def test_project_picker_lists_area_projects_and_toggles_preferred_scope(
     assert not picker.visible
 
 
+def test_development_area_picker_allows_multiple_preferred_projects(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    a = service.save_project("项目 A", first)
+    b = service.save_project("项目 B", second)
+    area = service.save_area("车载", [a.id, b.id])
+    area.bindings[0].priority = 9
+    area.bindings[1].priority = 1
+    service.store._save_areas([area])
+    app = FakeApplication()
+    client = DesktopClient(
+        root, app, FakeIncidentApplication(),  # type: ignore[arg-type]
+        knowledge_service=knowledge, workspace_service=service,
+    )
+
+    client._on_area_selected("车载")
+    state = client._project_picker_state()
+    assert state.read_only is False
+    assert [row.mode for row in state.rows] == ["radio", "check", "check"]
+
+    client._toggle_project(a.id)
+    client._toggle_project(b.id)
+    assert client._flow_preferred[FlowKind.DEVELOPMENT] == [a.id, b.id]
+    assert client._project_picker_state().rows[0].checked is False
+
+    operations = _capture_operation(client)
+    client.prompt_input.insert("1.0", "同时修改两个项目")
+    client._send_message()
+    operations[0]()
+
+    created = next(
+        item for item in app.sessions.values() if item.goal == "同时修改两个项目"
+    )
+    assert created.area_id == area.id
+    assert created.preferred_project_ids == [a.id, b.id]
+    assert created.project == a.id
+    assert app.calls[-1] == ("start", str(first), "同时修改两个项目", a.id)
+
+
+def test_active_area_session_updates_preferred_projects(
+    root: tk.Toplevel, tmp_path: Path,
+) -> None:
+    knowledge = MarkdownKnowledgeService(tmp_path / "ace")
+    service = WorkspaceConfigService(
+        store=WorkspaceConfigStore(tmp_path / "state"), knowledge=knowledge,
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    a = service.save_project("项目 A", first)
+    b = service.save_project("项目 B", second)
+    area = service.save_area("车载", [a.id, b.id])
+    area.bindings[0].priority = 9
+    area.bindings[1].priority = 1
+    service.store._save_areas([area])
+    session = _session()
+    session.workspace = str(first)
+    session.project = a.id
+    session.area_id = area.id
+    session.candidate_project_ids = [a.id, b.id]
+    session.project_roots = {a.id: str(first), b.id: str(second)}
+    session.authorized_roots = [str(first), str(second)]
+    session.preferred_project_ids = [a.id]
+    app = FakeApplication([session])
+    client = DesktopClient(
+        root, app, FakeIncidentApplication(),  # type: ignore[arg-type]
+        knowledge_service=knowledge, workspace_service=service,
+    )
+    client.session_id = session.id
+    client._render_session(session)
+
+    state = client._project_picker_state()
+    assert state.read_only is False
+    assert "修改作用于下一轮" in state.footer
+    assert client.project_chip.state == "normal"
+
+    client._toggle_project(b.id)
+    assert app.calls[-1] == ("update_project_scope", session.id, a.id, b.id)
+    assert session.preferred_project_ids == [a.id, b.id]
+    assert client.project_var.get() == "项目 A"
+
+    client._toggle_project(PROJECT_AUTO_KEY)
+    assert app.calls[-1] == ("update_project_scope", session.id)
+    assert session.preferred_project_ids == []
+
+
 def test_project_settings_creates_both_documents_and_keeps_them_on_rename(
     root: tk.Toplevel, tmp_path: Path,
 ) -> None:
@@ -3061,3 +3184,143 @@ def test_only_final_reply_is_in_chat_and_old_details_return_to_approved_target(r
     root.update()
     assert client.approval_frame.winfo_ismapped() and client._approval_content_key == review_key
     assert not app.calls
+
+
+def test_clarify_options_render_as_buttons_and_a_free_text_box(root) -> None:
+    session = _session(AgentStatus.NEEDS_INPUT)
+    session.last_decision = AgentDecision(
+        status=AgentStatus.NEEDS_INPUT,
+        message="**已确认**\n- 目标是 TwipNew3 页面\n\n**待确认**\n- 线体写在哪张表？",
+        options=["新建 T_RESUME_LINE 表", "复用 T_Resume", "写在 T_Wip"],
+    )
+    app = FakeApplication([session])
+    client = DesktopClient(root, app)
+    root.geometry("1350x800")
+    root.deiconify()
+    client.session_id = session.id
+    client._render_session(session)
+    root.update()
+
+    assert client.clarify_frame.winfo_ismapped()
+    buttons = [w for w in client.clarify_frame.winfo_children() if w.winfo_class() == "Button"]
+    entries = [w for w in client.clarify_frame.winfo_children() if w.winfo_class() == "Entry"]
+    # 三个候选答复 + 一个自由输入框。
+    assert len(buttons) == 3 and len(entries) == 1
+    assert "新建 T_RESUME_LINE 表" in buttons[0].cget("text")
+
+    # 输入框始终可编辑，执行中也不例外。
+    assert client.prompt_input.cget("state") == "normal"
+
+    operations = _capture_operation(client)
+    client._answer_clarify("复用 T_Resume")
+    # 点选候选答复等同于用户输入该文本并发送。
+    assert len(operations) == 1
+    # 选定后选项框立即收起，无需等到下一轮渲染或重新进入会话。
+    root.update()
+    assert not client.clarify_frame.winfo_ismapped()
+
+
+def test_clarify_options_hide_when_no_options_are_offered(root) -> None:
+    session = _session(AgentStatus.NEEDS_INPUT)
+    session.last_decision = AgentDecision(
+        status=AgentStatus.NEEDS_INPUT, message="请补充订单号。",
+    )
+    app = FakeApplication([session])
+    client = DesktopClient(root, app)
+    root.geometry("1350x800")
+    root.deiconify()
+    client.session_id = session.id
+    client._render_session(session)
+    root.update()
+
+    assert not client.clarify_frame.winfo_ismapped()
+
+
+def test_requirement_confirmation_uses_free_text_hint_without_buttons(root) -> None:
+    session = _session(AgentStatus.NEEDS_INPUT)
+    session.task_state = TaskState.WAITING_INPUT
+    session.awaiting_requirement_confirmation = True
+    session.last_decision = AgentDecision(
+        status=AgentStatus.NEEDS_INPUT,
+        message="请确认以下需求理解：\n1. 页面 A\n2. 接口 B\n回复“继续”或输入需要修改的地方。",
+    )
+    client = DesktopClient(
+        root, FakeApplication([session]),  # type: ignore[arg-type]
+    )
+    root.geometry("1350x800")
+    root.deiconify()
+    client.session_id = session.id
+    client._render_session(session)
+    root.update()
+
+    assert not client.clarify_frame.winfo_ismapped()
+    assert "请确认需求拆分" in client.status_var.get()
+    assert "继续" in client.prompt_placeholder.cget("text")
+    assert "需要修改" in client.prompt_placeholder.cget("text")
+
+
+def test_busy_send_is_queued_instead_of_dropped(root, tmp_path) -> None:
+    session = _session(AgentStatus.NEEDS_INPUT)
+    app = FakeApplication([session])
+    client = DesktopClient(root, app, workspace_service=FakeWorkspaceService(tmp_path))
+    client.session_id = session.id
+    client._set_busy(True, "正在执行")
+
+    client.prompt_input.insert("1.0", "改用 T_Resume")
+    client._send_message()
+
+    assert client._queued_message == "改用 T_Resume"
+    assert client.prompt_input.get("1.0", "end-1c").strip() == ""
+    assert "已排队" in client.status_var.get()
+
+
+def test_clarify_options_hide_once_the_session_moves_on(root) -> None:
+    session = _session(AgentStatus.NEEDS_INPUT)
+    session.last_decision = AgentDecision(
+        status=AgentStatus.NEEDS_INPUT, message="选哪个？", options=["A", "B", "C"],
+    )
+    app = FakeApplication([session])
+    client = DesktopClient(root, app)
+    root.geometry("1350x800")
+    root.deiconify()
+    client.session_id = session.id
+    client._render_session(session)
+    root.update()
+    assert client.clarify_frame.winfo_ismapped()
+
+    session.last_decision = AgentDecision(
+        status=AgentStatus.COMPLETED, message="done",
+    )
+    session.status = AgentStatus.COMPLETED
+    client._render_session(session)
+    root.update()
+    assert not client.clarify_frame.winfo_ismapped()
+
+
+def test_clarify_options_hide_after_option_is_picked(root, tmp_path) -> None:
+    session = _session(AgentStatus.NEEDS_INPUT)
+    session.last_decision = AgentDecision(
+        status=AgentStatus.NEEDS_INPUT, message="选哪个？", options=["A", "B", "C"],
+    )
+    app = FakeApplication([session])
+    client = DesktopClient(root, app, workspace_service=FakeWorkspaceService(tmp_path))
+    root.geometry("1350x800")
+    root.deiconify()
+    client.session_id = session.id
+    client._render_session(session)
+    root.update()
+    assert client.clarify_frame.winfo_ismapped()
+
+    operations = _capture_operation(client)
+    client._answer_clarify("A")
+    assert len(operations) == 1
+
+    session.last_decision = AgentDecision(status=AgentStatus.COMPLETED, message="done")
+    session.status = AgentStatus.COMPLETED
+    client._result_queue.put(("success", AgentOutcome(
+        session_id=session.id, workspace=session.workspace,
+        status=AgentStatus.COMPLETED, message="done",
+    )))
+    client._drain_results()
+    root.update()
+    assert not client.clarify_frame.winfo_ismapped()

@@ -28,6 +28,12 @@ READ_ONLY_GIT_RULES = (
     "Bash(git ls-files:*)",
     "Bash(git rev-parse:*)",
 )
+# 只读文件命令；参数路径仍由 BashCommandGuard 逐个校验是否在工作区内。
+READ_ONLY_FILE_RULES = (
+    "Bash(wc:*)",
+    "Bash(head:*)",
+    "Bash(tail:*)",
+)
 
 
 class ExecutionPolicy:
@@ -98,7 +104,7 @@ class ExecutionPolicy:
         if mode == AgentMode.INSPECT:
             return PolicyProfile(
                 READ_ONLY_TOOLS,
-                (*self._READ_ONLY, *READ_ONLY_GIT_RULES),
+                (*self._READ_ONLY, *READ_ONLY_GIT_RULES, *READ_ONLY_FILE_RULES),
             )
         if mode == AgentMode.IMPLEMENT:
             tools = (*self._READ_ONLY, "Edit", "Write")

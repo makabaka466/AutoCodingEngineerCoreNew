@@ -343,6 +343,11 @@ class AgentApplication:
         if restrict_to_projects(session, allowed_project_ids):
             self._engine.sessions.save(session)
 
+    def update_project_scope(
+        self, session_id: str, preferred_project_ids: list[str],
+    ) -> AgentOutcome:
+        return self._engine.update_project_scope(session_id, preferred_project_ids)
+
     def send(
         self,
         session_id: str,
@@ -501,6 +506,7 @@ def build_application(
         database_reference=database_reference,
         max_query_rounds=configured.database_max_query_rounds,
         max_query_repair_rounds=configured.development_max_query_repair_rounds,
+        max_live_db_queries=configured.development_max_live_db_queries,
         max_replan_rounds=configured.agent_max_replan_rounds,
         owner_id=owner_id,
         knowledge_retriever=(

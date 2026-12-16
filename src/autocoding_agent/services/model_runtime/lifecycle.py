@@ -251,6 +251,7 @@ class RuntimeLifecycle:
         runtime_session_id: str | None = None,
         call_summary: CallSummary | None = None,
         model_message: str | None = None,
+        usage: AgentUsage | None = None,
     ) -> None:
         """把已启动 Run 转为唯一且不可改写的终态，并生成对应事件。"""
 
@@ -277,6 +278,10 @@ class RuntimeLifecycle:
                 data={
                     "run_id": run.id,
                     "mode": run.mode,
+                    "model": (getattr(session, "vision_model", "") if run.mode == "vision"
+                              else getattr(session, "reasoning_model", "")),
+                    "duration_ms": max(0, int((now - run.started_at).total_seconds() * 1000)),
+                    "usage": usage.model_dump() if usage else {},
                     "call_number": len(session.runs),
                     "call_summary": call_summary.model_dump() if call_summary else None,
                     "model_message": None if call_summary else (model_message or "")[:300],

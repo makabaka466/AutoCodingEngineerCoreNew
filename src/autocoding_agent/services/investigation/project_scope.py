@@ -171,6 +171,45 @@ class ProjectScope:
         return matched
 
 
+def update_preferred_projects(session: Any, preferred_project_ids: list[str] | None) -> bool:
+    """调整区域任务的重点项目顺序；不改变区域根目录、主项目或写权限。"""
+    if not getattr(session, "area_id", None):
+        raise ValueError("只有区域任务支持调整项目选择。")
+    roots = [
+        str(Path(root).expanduser().resolve())
+        for root in (getattr(session, "authorized_roots", []) or [])
+        if root
+    ]
+    authorized = set(roots)
+    project_roots = {
+        project_id: str(Path(root).expanduser().resolve())
+        for project_id, root in (getattr(session, "project_roots", {}) or {}).items()
+        if project_id and root and (
+            not authorized or str(Path(root).expanduser().resolve()) in authorized
+        )
+    }
+    candidates = [
+        project_id for project_id in (getattr(session, "candidate_project_ids", []) or [])
+        if project_id in project_roots
+    ] or list(project_roots)
+    allowed = set(candidates)
+    selected = list(dict.fromkeys(preferred_project_ids or []))
+    unknown = [project_id for project_id in selected if project_id not in allowed]
+    if unknown:
+        raise ValueError("勾选的项目不属于当前区域任务，请刷新后重试。")
+    previous = list(getattr(session, "preferred_project_ids", []) or [])
+    if selected == previous:
+        return False
+    session.preferred_project_ids = selected
+    session.events.append(AgentEvent(
+        type=EventType.PROJECT_SCOPE_UPDATED,
+        actor="user",
+        message="用户调整了优先项目；仅影响后续轮次的调查顺序，不扩大写权限。",
+        data={"from": previous, "to": selected, "area_id": session.area_id},
+    ))
+    return True
+
+
 def restrict_to_projects(session: Any, allowed_project_ids: list[str] | set[str]) -> bool:
     """每轮执行前把任务范围收缩到当前用户仍可访问的项目；只缩不扩。"""
     allowed = {project_id for project_id in allowed_project_ids if project_id}
@@ -311,17 +350,19 @@ def write_scope_mounts(
     approved_project_ids: list[str],
     attachment_dirs: list[str],
 ) -> tuple[list[str], dict[str, str], list[str]]:
-    """写阶段只挂载主项目与获批项目；附件目录优先占用有限挂载名额。"""
+    """写阶段只挂载主项目与获批项目；获批项目优先占用有限挂载名额。"""
     approved = set(approved_project_ids)
     entries = [
         entry for entry in scope.entries
         if entry.root == scope.primary_root or entry.project_id in approved
     ]
     reserved = list(dict.fromkeys(attachment_dirs))
-    budget = max(0, _MAX_ADDITIONAL_DIRS - len(reserved))
-    selected = [entry for entry in entries if entry.root != scope.primary_root][:budget]
+    selected = [
+        entry for entry in entries if entry.root != scope.primary_root
+    ][:_MAX_ADDITIONAL_DIRS]
+    remaining = max(0, _MAX_ADDITIONAL_DIRS - len(selected))
     additional = list(dict.fromkeys(
-        (*[entry.root for entry in selected], *reserved),
+        (*[entry.root for entry in selected], *reserved[:remaining]),
     ))[:_MAX_ADDITIONAL_DIRS]
     mounted = [scope.primary_root, *[entry.root for entry in selected]]
     root_projects = {
@@ -381,7 +422,9 @@ def scope_prompt(session: Any) -> str:
         f"area: {area_id}\n"
         "preferred changes investigation order only. Only roots mounted for this run can be "
         "read directly; if a needed project is absent, report the scope limit instead of "
-        "guessing. Cite project_id and a project-relative path. A same-named file in another "
-        "project is a different file; never substitute it.\n"
+        "guessing. Writes still require an approved proposal per project and file; all "
+        "authorized projects may be proposed, not only the primary project. Cite project_id "
+        "and a project-relative path. A same-named file in another project is a different "
+        "file; never substitute it.\n"
         + "\n".join(lines) + "\n</project_scope>\n"
     )

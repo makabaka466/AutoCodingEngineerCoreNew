@@ -11,7 +11,10 @@ Use this method only in implement mode.
    with the same responsibility; this does not require extraction. Avoid chains of generic helper
    wrappers; normal Business/DAO layering is unaffected.
 6. Self-check compatibility, clear naming, and direct flow; report exact workspace-relative changed
-   files. When executable validation is warranted, request verify approval rather than claiming it ran.
+   files. Keep the final message a concise outcome summary with material validation results and
+   remaining risks; the host appends the detailed execution audit, so do not repeat the approved
+   proposal. When executable validation is warranted, request verify approval rather than claiming
+   it ran.
 
 If new evidence requires a material change to the approved design, additional files, or broader
 impact, stop before expanding the edit and return a new `approval_required` modify proposal for the

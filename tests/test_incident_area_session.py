@@ -87,6 +87,34 @@ def test_engine_persists_area_scope_snapshot(tmp_path):
     }
 
 
+def test_engine_updates_preferred_projects_without_changing_roots(tmp_path):
+    primary = tmp_path / "primary"
+    secondary = tmp_path / "secondary"
+    primary.mkdir()
+    secondary.mkdir()
+    engine = IncidentEngine(OneShotRuntime(), JsonIncidentStore(tmp_path / "state"), None)
+    outcome = engine.start(
+        primary,
+        "订单页面异常。",
+        area_id="ace-area-vehicle",
+        preferred_project_ids=["ace-mes"],
+        candidate_project_ids=["ace-mes", "ace-interface"],
+        authorized_roots=[str(primary), str(secondary)],
+        project_roots={
+            "ace-interface": str(primary), "ace-mes": str(secondary),
+        },
+    )
+    session = engine.get_session(outcome.session_id)
+    roots = (list(session.authorized_roots), dict(session.project_roots))
+
+    engine.update_project_scope(session.id, ["ace-interface"])
+
+    updated = engine.get_session(session.id)
+    assert updated.preferred_project_ids == ["ace-interface"]
+    assert (updated.authorized_roots, updated.project_roots) == roots
+    assert updated.events[-1].type.value == "project_scope_updated"
+
+
 def test_legacy_start_keeps_single_root_snapshot(tmp_path):
     workspace = tmp_path / "repo"
     workspace.mkdir()

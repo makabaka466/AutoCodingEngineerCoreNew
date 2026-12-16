@@ -39,6 +39,105 @@ def test_other_commands_and_shell_composition_are_blocked() -> None:
         assert violation.retryable
 
 
+def test_git_global_options_keep_read_only_commands_allowed() -> None:
+    """`git -C <dir> status` 仍是只读命令，不能因为全局选项被误拦。"""
+
+    guard = BashCommandGuard(["Bash(git status:*)", "Bash(git log:*)"])
+
+    assert guard.inspect("Bash", {"command": 'git -C "D:/repo" status --short'}) is None
+    assert guard.inspect("Bash", {"command": "git --no-pager log -3"}) is None
+    assert guard.inspect("Bash", {"command": "git -c core.quotepath=false log -1"}) is None
+    # 子命令必须仍在白名单内。
+    assert guard.inspect("Bash", {"command": "git -C D:/repo push"}) is not None
+    assert guard.inspect("Bash", {"command": "git -C D:/repo status && rm -rf ."}) is not None
+
+
+def test_git_chdir_outside_workspace_is_blocked(tmp_path) -> None:
+    inside = tmp_path / "repo"
+    inside.mkdir()
+    outside = tmp_path / "other"
+    outside.mkdir()
+    guard = BashCommandGuard(
+        ["Bash(git status:*)"], workspace_roots=[str(inside)],
+    )
+
+    assert guard.inspect("Bash", {"command": f'git -C "{inside}" status'}) is None
+    violation = guard.inspect("Bash", {"command": f'git -C "{outside}" status'})
+    assert violation is not None
+    assert "授权范围" in violation.reason
+
+
+def test_git_chdir_relative_subdirectory_resolves_from_workspace_root(tmp_path) -> None:
+    inside = tmp_path / "repo"
+    (inside / "qtmes").mkdir(parents=True)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    guard = BashCommandGuard(
+        ["Bash(git log:*)", "Bash(git status:*)"], workspace_roots=[str(inside)],
+    )
+
+    assert guard.inspect("Bash", {"command": "git -C qtmes log -5 --oneline"}) is None
+    assert guard.inspect("Bash", {"command": 'git -C "qtmes" status'}) is None
+    violation = guard.inspect("Bash", {"command": "git -C ../other log -1"})
+    assert violation is not None
+    assert "授权范围" in violation.reason
+
+
+def test_read_only_file_commands_stay_inside_the_workspace(tmp_path) -> None:
+    inside = tmp_path / "repo"
+    inside.mkdir()
+    (inside / "a.cs").write_text("x\n" * 3, encoding="utf-8")
+    guard = BashCommandGuard(
+        ["Bash(wc:*)", "Bash(head:*)", "Bash(tail:*)"],
+        workspace_roots=[str(inside)],
+    )
+
+    assert guard.inspect("Bash", {"command": "wc -l a.cs"}) is None
+    assert guard.inspect("Bash", {"command": "wc -l a.cs b.cs"}) is None
+    assert guard.inspect("Bash", {"command": "head -n 20 a.cs"}) is None
+    assert guard.inspect("Bash", {"command": "tail -n 5 a.cs"}) is None
+
+    for command in (
+        "wc -l C:/Windows/win.ini",
+        "wc -l ../escape.cs",
+        "wc -x a.cs",
+        "wc",
+        "head -n 10 C:/Windows/win.ini",
+    ):
+        assert guard.inspect("Bash", {"command": command}) is not None, command
+
+
+def test_read_only_file_commands_need_an_authorized_root() -> None:
+    """没有工作区根时无法证明读取已授权，按拒绝处理。"""
+
+    guard = BashCommandGuard(["Bash(wc:*)"])
+
+    assert guard.inspect("Bash", {"command": "wc -l a.cs"}) is not None
+
+
+def test_cd_into_the_workspace_then_one_allowed_command(tmp_path) -> None:
+    inside = tmp_path / "repo"
+    inside.mkdir()
+    outside = tmp_path / "other"
+    outside.mkdir()
+    guard = BashCommandGuard(
+        ["Bash(wc:*)", "Bash(git status:*)"], workspace_roots=[str(inside)],
+    )
+
+    assert guard.inspect(
+        "Bash", {"command": f'cd "{inside}" && wc -l a.cs b.cs'},
+    ) is None
+    assert guard.inspect("Bash", {"command": f'cd "{inside}" && git status'}) is None
+
+    for command in (
+        f'cd "{outside}" && wc -l a.cs',
+        f'cd "{inside}" && rm -rf .',
+        f'cd "{inside}" && wc -l a.cs && rm x',
+        f'cd "{inside}" && wc -l C:/Windows/win.ini',
+    ):
+        assert guard.inspect("Bash", {"command": command}) is not None, command
+
+
 def test_non_bash_tools_are_ignored() -> None:
     guard = BashCommandGuard(["Bash(git log:*)"])
 

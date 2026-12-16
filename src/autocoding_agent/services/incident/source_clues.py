@@ -50,7 +50,8 @@ def source_investigation_hint(
         return ""
     clue = message.partition("\n\nPage hint:\n")[0]
     # 已在上游调查时，等材料是合法的中间态；新消息给了技术线索时仍可重新定位。
-    has_target = has_source_clue(clue) or bool(attachments)
+    explicit_source = has_source_clue(clue)
+    has_target = explicit_source or bool(attachments)
     if session.trace and not has_target:
         return ""
     if not has_target and entry:
@@ -67,20 +68,28 @@ def source_investigation_hint(
     unverified_path = conflict_deferred and entry and any(
         item.kind == "code" and not item.verified for item in entry.evidence
     )
+    # 已有源码或接口线索时，识图回执只证明读过截图，不能替代对入口的查找。
+    check_source = explicit_source or bool(entry and entry.source_paths)
     if not unverified_path:
         for event in cycle_events(session):
             if (event.command_id != command_id or event.type != EventType.TOOL_FINISHED
                     or event.data.get("is_error") is not False):
                 continue
             tool = str(event.data.get("tool_name", "")).lower()
-            if tool in {"grep", "glob"} or (tool == "read" and (
-                event.data.get("image_delivered")
-                or has_source_clue(str(event.data.get("path", "")))
-            )):
+            if tool in {"grep", "glob"}:
                 return ""
+            if tool != "read":
+                continue
+            read_image = event.data.get("image_delivered")
+            if check_source and read_image:
+                continue
+            if read_image or has_source_clue(str(event.data.get("path", ""))):
+                return ""
+    target = ("source file, stack frame, route or error" if check_source
+              else "source file, stack frame, route, attachment or investigation target")
     return (
-        "Use the current user's source file, stack frame, route, attachment or investigation "
-        "target for one focused read/search. Reuse prior verified reads. State what the check "
+        f"Use the current user's {target} for one focused read/search. "
+        "Reuse prior verified reads. State what the check "
         "distinguishes. Keep the entry a candidate until supported. Do not run rejected SQL "
         "or treat a similar entry as confirmed. If the evidence still leaves ambiguity, ask "
         "one question about the business operation the user actually performed."

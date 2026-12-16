@@ -101,19 +101,19 @@ class Settings(BaseSettings):
         description="单次运行允许的模型调用上限；达到后保存进展并暂停。",
     )
     agent_max_tool_output_chars_per_run: int = Field(
-        default=150_000,
+        default=1_000_000,
         ge=10_000,
         le=1_000_000,
         description="单次运行累计工具输出字符上限；达到后保存进展并暂停。",
     )
     agent_search_budget: int = Field(
-        default=50,
+        default=100,
         ge=10,
         le=200,
         description="单轮源码搜索基础额度；有新搜索进展时自动延长。",
     )
     agent_search_hard_limit: int = Field(
-        default=100,
+        default=200,
         ge=10,
         le=500,
         description="单轮源码搜索的硬上限，自动延长不能超过该值。",
@@ -132,7 +132,7 @@ class Settings(BaseSettings):
     )
     compact_phase_prompts: bool = Field(
         default=True,
-        description="按已授权阶段筛选提示词；关闭可回退到完整规则，权限和证据校验不变。",
+        description="按阶段精简内置提示词与模型输出结构，关闭后恢复完整说明与字段。",
     )
     max_budget_usd: float | None = Field(default=None, gt=0)
     hermes_skills_enabled: bool = True
@@ -153,10 +153,19 @@ class Settings(BaseSettings):
         ge=1,
         le=60,
     )
-    database_max_query_rounds: int = Field(default=2, ge=1, le=5)
+    database_max_query_rounds: int = Field(
+        default=3, ge=1, le=5,
+        description="开发任务只读查询轮次上限；为失败后的自动纠正留出余量。",
+    )
     development_max_query_repair_rounds: int = Field(
         default=1, ge=0, le=3,
         description="开发任务只读查询失败后，自动回灌错误并允许纠正的次数。",
+    )
+    development_max_live_db_queries: int = Field(
+        default=20,
+        ge=1,
+        le=100,
+        description="开发只读调查中 ace-db 工具允许执行的查询总数上限。",
     )
     incident_max_page_query_rounds: int = Field(default=2, ge=1, le=5)
     incident_max_business_query_rounds: int = Field(default=2, ge=1, le=5)

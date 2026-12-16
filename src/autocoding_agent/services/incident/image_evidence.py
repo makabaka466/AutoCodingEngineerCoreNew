@@ -10,6 +10,7 @@ from autocoding_agent.model.incident.session import IncidentSession
 from autocoding_agent.model.investigation.assessment import TaskObservation
 from autocoding_agent.model.investigation.image import ImageEvidence
 from autocoding_agent.services.investigation.attachments import file_sha256
+from autocoding_agent.services.investigation.vision import verified_images
 
 _MAX_IMAGES = 8
 _MAX_BRIEF_IMAGES = 5
@@ -100,19 +101,34 @@ def record_image_evidence(
 
 def image_evidence_payload(
     session: IncidentSession, *, limit: int = _MAX_BRIEF_IMAGES,
+    image_ids: set[str] | None = None, reuse_previous: bool = False,
 ) -> list[dict[str, object]]:
     payload: list[dict[str, object]] = []
-    for item in reversed(session.image_evidence[-limit:]):
+    images = verified_images(session) if session.vision_model else session.image_evidence
+    # 图号随用户消息重置。按附件合并同一张图的整图和复核记录，不能拼入上轮同号图片。
+    current = [item for item in images if item.cycle_number == session.cycle_number]
+    if image_ids:
+        current = [item for item in current if item.attachment_id in image_ids]
+    elif not current and reuse_previous:
+        current = [item for item in images if item.cycle_number == session.cycle_number - 1]
+    groups: dict[str, list[ImageEvidence]] = {}
+    for item in reversed(current):
+        groups.setdefault(item.attachment_id, []).append(item)
+    for records in list(groups.values())[:limit]:
+        item = records[0]
+        observations = dict.fromkeys(
+            (obs.summary, obs.reference)
+            for record in records if record.sha256 == item.sha256
+            for obs in record.observations
+        )
         payload.append({
             **({"number": item.number, "attachment_id": item.attachment_id, "focus": item.focus}
-               if session.vision_model else {"path": _clip(item.path, 500)}),
-            "name": _clip(item.name, 200),
-            "sha256": item.sha256,
+               if session.vision_model else {"path": _clip(item.path, 500),
+                                             "name": _clip(item.name, 200), "sha256": item.sha256}),
             "cycle": item.cycle_number,
             "observations": [
-                {"summary": _clip(observation.summary, 240),
-                 "reference": _clip(observation.reference, 240)}
-                for observation in item.observations[:_MAX_OBSERVATIONS]
+                {"summary": _clip(summary, 240), "reference": _clip(reference, 240)}
+                for summary, reference in list(observations)[:_MAX_OBSERVATIONS]
             ],
             "unresolved": [
                 _clip(value, 240) for value in item.unresolved[:_MAX_UNRESOLVED]

@@ -46,6 +46,7 @@ class EventType(StrEnum):
     KNOWLEDGE_RETRIEVED = "knowledge_retrieved"
     KNOWLEDGE_RETRIEVAL_FAILED = "knowledge_retrieval_failed"
     PROJECT_SCOPE_MOUNTED = "project_scope_mounted"
+    PROJECT_SCOPE_UPDATED = "project_scope_updated"
     PROJECT_PROBE = "project_probe"
     PROJECT_ATTRIBUTED = "project_attributed"
     PROJECT_SCOPE_EXPANDED = "project_scope_expanded"

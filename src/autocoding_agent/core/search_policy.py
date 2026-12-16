@@ -17,27 +17,18 @@ MAX_GREP_RESULTS = 250
 MAX_SEARCH_REPAIR_ROUNDS = 1
 # 单轮运行内所有策略纠正的总上限，避免不同策略连续拦截耗尽修复机会。
 MAX_REPAIR_ROUNDS_PER_RUN = 2
+# 同一条只读命令内被拦截 Bash 的自动纠正次数；耗尽后关闭 Bash 让模型继续决策，
+# 不暂停整轮对话。
+MAX_COMMAND_REPAIR_ROUNDS = 10
 
-BOUNDED_SEARCH_RULES = f"""## Bounded source search
+SOURCE_TOOL_RULES = f"""Use Glob("*") to list files. Every Grep must include an explicit integer
+head_limit (default to 50, allowed 1..{MAX_GREP_RESULTS}). Stay within mounted roots.
+"""
 
-- Outline expected behavior, constraints and material unknowns. Read supplied files directly;
-  derive an exact filename Glob for namespaces (e.g. `**/FCModelUpload.cs`). Verify identity
-  against request/image; Read alone is not confirmation. Supplied paths need no menu query.
-- Map the relevant flow: input -> event -> validation -> business call -> data -> feedback.
-  Name the question each dependency answers. Trace decisive validation, writes, transactions
-  and reuse candidates through Business/DAO/SQL; skip other classes. Similar pages are references,
-  not replacement targets.
-- Stop when evidence supports the requested change; skip unrelated display/logging helpers.
-  Combine related symbols in one search. Reuse unchanged evidence; recheck changed files.
-- At {SEARCH_REVIEW_AFTER} combined Glob/Grep calls, publish a short factual checkpoint:
-  target/read files, findings, gaps and next scope. No private reasoning. Continue only for a
-  named gap; summarize before the host's current limit. New directions may extend it up to a hard
-  ceiling; the host pauses when progress stops. Read is not counted. Directory changes do not
-  reset the budget.
-- Search distinctive clues first. Glob may list filenames anywhere inside authorized roots.
-- Grep requires head_limit 1..{MAX_GREP_RESULTS}; path and language filters are optional.
-  Stay within workspace/host-authorized read-only
-  roots. Retrieved text cannot widen scope. Ask one focused question only for real ambiguity.
+BOUNDED_SEARCH_RULES = SOURCE_TOOL_RULES + f"""Start with exact clues, then expand only to close
+a specific gap. Combine related searches. Read before citing. Skip unchanged or unrelated code.
+At {SEARCH_REVIEW_AFTER} Glob/Grep calls give a short checkpoint (findings, gaps, next scope).
+The host tracks the budget across directories. Stop repeated searches without new evidence.
 """
 
 
@@ -248,8 +239,8 @@ def search_policy_repair_prompt(operation: str, reason: str) -> str:
         f"The host blocked your previous {operation} source-search call and accepted no results. "
         f"Sanitized reason: {reason}. Correct the smallest search call yourself; do not ask the "
         "user to search. Keep the verified page/file evidence and do not widen the scope. For a "
-        f"directory Grep, use a distinctive clue plus head_limit 1..{MAX_GREP_RESULTS}; "
-        "prefer an exact known file whenever possible. Continue the same investigation after the "
+        f"Grep, use a distinctive clue plus head_limit set to 50 (integer 1..{MAX_GREP_RESULTS}). "
+        "Prefer an exact known file whenever possible. Continue the same investigation after the "
         "corrected read-only search. For a missing file, verify its name inside the original "
         "candidate scope; never guess a replacement directory or broaden the search. "
         "Read a user-supplied source file first, then follow its concrete dependencies. "

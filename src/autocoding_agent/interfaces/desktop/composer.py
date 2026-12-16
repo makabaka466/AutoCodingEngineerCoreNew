@@ -107,8 +107,13 @@ class MessageComposer:
         self.prompt_input.bind("<FocusOut>", lambda _: self.composer_panel.configure(
             highlightthickness=0), add="+")
 
+        # 澄清选项：模型给出候选答复时显示可点选按钮 + 自由输入框。
+        self.clarify_frame = tk.Frame(self.composer_frame, bg=COLORS["surface_subtle"])
+        self.clarify_frame.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 6))
+        self.clarify_frame.grid_remove()
+
         self.attachment_frame = tk.Frame(self.composer_frame, bg=COLORS["accent_soft"])
-        self.attachment_frame.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 6))
+        self.attachment_frame.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 6))
         self.attachment_frame.grid_columnconfigure(0, weight=1)
         tk.Label(
             self.attachment_frame,
@@ -137,7 +142,7 @@ class MessageComposer:
         self.attachment_frame.grid_remove()
 
         action_row = tk.Frame(self.composer_frame, bg=COLORS["input"])
-        action_row.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 11))
+        action_row.grid(row=6, column=0, sticky="ew", padx=12, pady=(0, 11))
         action_row.grid_columnconfigure(2, weight=1)
         self.context_button = IconButton(
             action_row, "plus", "添加图片、文件或使用项目工具", show_context)

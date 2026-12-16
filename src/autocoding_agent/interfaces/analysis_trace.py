@@ -26,6 +26,25 @@ def _model_label(value: object) -> str:
     return name if re.fullmatch(r"[\w][\w.:+-]*(?:/[\w][\w.:+-]*)?", name) else ""
 
 
+def _model_usage(data: dict) -> list[str]:
+    """两类模型共用同一组已核验的计量字段，不展示供应商原始响应。"""
+    lines = []
+    duration = data.get("duration_ms")
+    if type(duration) is int and duration > 0:
+        lines.append(f"耗时 {duration} 毫秒")
+    usage = data.get("usage")
+    if isinstance(usage, dict) and data.get("status") != "cached":
+        for key, label in (("input_tokens", "输入"), ("output_tokens", "输出"),
+                           ("cache_read_tokens", "缓存读取")):
+            count = usage.get(key)
+            if type(count) is int and count >= 0:
+                lines.append(f"{label} {count} tokens")
+        cost = usage.get("cost_usd")
+        if type(cost) in (int, float) and cost >= 0:
+            lines.append(f"费用 {cost:.6f} 美元")
+    return lines
+
+
 def _query_detail(row: dict) -> str:
     """新事件和历史审计共用安全字段白名单，避免复制SQL、参数和结果行。"""
     lines = []
@@ -206,19 +225,7 @@ class AnalysisTrace:
             model = _model_label(data.get("model"))
             if model:
                 lines.append(f"识图模型 · {model}")
-            duration = data.get("duration_ms")
-            if type(duration) is int and duration > 0:
-                lines.append(f"耗时 {duration} 毫秒")
-            usage = data.get("usage")
-            if isinstance(usage, dict) and status != "cached":
-                for field_name, name in (("input_tokens", "输入"), ("output_tokens", "输出"),
-                                         ("cache_read_tokens", "缓存读取")):
-                    count = usage.get(field_name)
-                    if type(count) is int and count >= 0:
-                        lines.append(f"{name} {count} tokens")
-                cost = usage.get("cost_usd")
-                if type(cost) in (int, float) and cost >= 0:
-                    lines.append(f"费用 {cost:.6f} 美元")
+            lines.extend(_model_usage(data))
             detail = "\n".join(lines)
         elif kind == "runtime_activity" and data.get("kind") == "assistant_message":
             text = event.message.strip()
@@ -273,6 +280,9 @@ class AnalysisTrace:
                                                   ("next_step", "下一步")) if report.get(key))
             if not detail:
                 detail = "模型未提供分项小结。\n" + summary
+            model = _model_label(data.get("model"))
+            if model:
+                detail = "\n".join([detail, f"推理模型 · {model}", *_model_usage(data)])
         elif kind == "decision_recorded" and isinstance(data.get("trace"), dict):
             trace = data["trace"]
             source, title = "宿主核验", "异常原因溯源"

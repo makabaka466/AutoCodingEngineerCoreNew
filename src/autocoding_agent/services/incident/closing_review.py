@@ -139,7 +139,7 @@ def review_closing_queries(runtime: StructuredRuntime, life: RuntimeLifecycle, s
                     reason="收尾解读未通过校验或运行失败，已保留查询结果。")
         return None
     life.finish(session, run, command_id=command_id, status=RunStatus.COMPLETED, reason=None,
-                runtime_session_id=result.runtime_session_id)
+                runtime_session_id=result.runtime_session_id, usage=result.usage)
     if review.relation == "contradicts_direct_cause":
         decision.assessment.result = ResultKind.PARTIAL
         decision.assessment.missing = [

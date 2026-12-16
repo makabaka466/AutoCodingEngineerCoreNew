@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -35,6 +36,21 @@ def execute_queries(
                 max(0, int((time.monotonic() - started_at) * 1000)),
             )
         yield result
+
+
+def query_result_message(
+    queries: Sequence[DataQuery], results: Sequence[QueryResult], event_id: str,
+) -> str:
+    """仅向当前模型回送已成功的查询前缀。事件及项目消除跨库同名结果歧义。"""
+    return json.dumps([
+        {
+            **result.model_dump(mode="json"),
+            "event_id": event_id,
+            "project_id": query.project_id,
+            "datasource_id": result.source.datasource_id if result.source else query.datasource_id,
+        }
+        for query, result in zip(queries[:len(results)], results, strict=True)
+    ], ensure_ascii=False, separators=(",", ":"))
 
 
 def successful_observations(

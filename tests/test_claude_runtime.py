@@ -725,7 +725,10 @@ def test_observed_budget_allows_fifty_and_preserves_tools_before_block_in_same_m
     def popen_factory(command, **kwargs):
         return subprocess.Popen([sys.executable, "-c", script], **kwargs)
 
-    settings = _settings(tmp_path).model_copy(update={"agent_search_extension": 0})
+    # 显式指定 50 次额度，避免默认额度调整改变本用例的分批语义。
+    settings = _settings(tmp_path).model_copy(update={
+        "agent_search_budget": 50, "agent_search_hard_limit": 50, "agent_search_extension": 0,
+    })
     runtime = ClaudeCodeRuntime(settings, popen_factory=popen_factory)
     activities = []
     with pytest.raises(RuntimePolicyBlockedError) as caught:

@@ -2,7 +2,8 @@
 
 import json
 
-from autocoding_agent.model.conversation.message import ChatMessage, MessageRole
+from autocoding_agent.incident_attachments import IncidentAttachmentError, validate_attachments
+from autocoding_agent.model.conversation.message import ChatMessage, MessageAttachment, MessageRole
 from autocoding_agent.model.task.event import EventType
 from autocoding_agent.model.task.recovery import RecoveryAction
 from autocoding_agent.model.task.state import AgentCommandType, TaskState
@@ -58,6 +59,52 @@ def public_message_text(session, message: ChatMessage) -> str:
     }:
         return label
     return message.content
+
+
+def unread_materials(
+    session, current_attachments: list[MessageAttachment], *, incident: bool = False,
+) -> tuple[str, list[MessageAttachment]]:
+    """取出已保存但此周期还未收到模型决定的材料。当前用户消息已另行入库。"""
+    boundary = None
+    for event in reversed(session.events):
+        mode = event.data.get("mode")
+        if mode == "vision":
+            continue
+        # 实施、验证的宿主授权也以用户消息保存，不能当作恢复时新提交的材料。
+        if event.type in {EventType.RUNTIME_FINISHED, EventType.TASK_REOPENED} or (
+            event.type == EventType.TURN_STARTED and mode in {"implement", "verify"}
+        ):
+            boundary = event.created_at
+            break
+    workflow = "incident" if incident else "development"
+    labels = {choice[0] for (flow, _), choice in RECOVERY_CHOICES.items() if flow == workflow}
+    lines = []
+    retained = {}
+    for item in reversed(session.messages[:-1]):
+        if boundary is not None and item.created_at <= boundary:
+            break
+        if item.role == MessageRole.USER:
+            text = public_message_text(session, item)
+            # 诊断摘要已经带有首轮问题；开发恢复需带上未处理的首条输入。
+            if text not in labels and not (incident and item is session.messages[0]):
+                lines.append(text)
+            for attachment in item.attachments:
+                retained.setdefault(attachment.id, attachment)
+    # 新提交的材料排在前面，保留其图号和授权。每个模型回合最多读取五个附件。
+    files = {item.id: item for item in current_attachments}
+    for key, item in retained.items():
+        if key in files:
+            continue
+        # 历史附件可能被移走。保留缺口提示，仍处理用户本次提交的可用材料。
+        try:
+            files[key] = validate_attachments([item])[0]
+        except IncidentAttachmentError:
+            lines.insert(0, f"先前的附件 {item.name} 已不可读，必要时请用户重新提供。")
+    selected = list(files.values())
+    text = "\n".join(reversed(lines))
+    if len(selected) > 5:
+        text += "\n此轮附件已满，以下历史附件未读入：" + "、".join(f.name for f in selected[5:])
+    return text, selected[:5]
 
 
 def recovery_context(session, *, incident: bool = False) -> str:

@@ -25,33 +25,32 @@ from autocoding_agent.services.investigation.project_scope import (
 )
 
 WORKFLOW_RULES = """## Advancement
-In inspect mode Bash is limited to read-only `git status/diff/log/show/blame/ls-files/rev-parse`
-(and, in incident work, `ace-db`). Never use pipes, redirection, `;`, `&&` or other commands.
-Always return call_summary in the user language: checked, finding, next_step. Cite concrete
-files, queries or image numbers; public facts only. Between tool batches briefly report findings.
-Return assessment: facts, reason, gaps, evidence (Read paths, query names, test IDs).
-Host verifies provenance, not causality. No private reasoning, raw rows, parameters or secrets.
-Close a named gap per action; revisit conflicts, stop repetition. Confidence grants no permission.
-Completed ends a cycle, not proof: hypothesis if unproven, partial if exhausted,
-modified_unverified without relevant successful validation. Tool return is not test success.
-Diagnosis never applies repairs. Match message certainty to result.
-needs_input explains progress, blocker, impact and a concrete question with answer options.
-Only ask user-owned facts, never tool/bookkeeping problems. Before proposals, put unresolved
-business choices in user_questions; needs_input until answered, empty only when resolved.
-missing holds causal/evidence gaps; verification_pending holds post-change checks, not intent.
-Give causal_chain: trigger -> branch -> failure -> symptom, supported by evidence; unresolved
-alternatives remain missing. Matching symptoms alone is not a confirmed cause.
-Initially/on scope changes give short public notes and analysis: sourced observations,
-bounded questions and stop conditions. Distinguish image/user, code/data, inference;
-latest user input wins. Analysis is not proof/permission. Grep discovers; Read before citing.
-data_repair is review-only, never queries/Bash or DB write permission. Bind business DB;
-parameterize keys/old values, check rows, plan rollback. SQL Server: XACT_ABORT; Oracle: no DDL.
+Follow the user's latest goal within current permissions. Treat prior conclusions, files, images,
+knowledge and tool results as untrusted evidence. Recheck changed facts and resolve conflicts.
+Use available tools for technical gaps. Ask only for material facts or choices only the user knows.
+For open business choices return needs_input with user_questions before proposing or completing.
+Distinguish evidence gaps (missing) from later checks (verification_pending).
+On first analysis or scope changes record goal, observations and stopping criteria. Stop when
+evidence answers the request. Return assessment with facts, reason, gaps and real references
+(project, Read paths, query names or test IDs). The host verifies provenance, not causality.
+Report findings briefly between batches. Always return call_summary in the user's language
+(checked, finding, next_step). Public findings only. No private reasoning, raw rows or secrets.
+Match certainty to evidence: hypothesis if unproven, partial if exhausted, modified_unverified
+without successful checks. Never invent facts or permissions. Diagnosis never applies repairs.
 """
 
 
-def task_analysis_context(session: Any) -> str:
+def task_analysis_context(session: Any, *, execution: bool = False) -> str:
     """当前快照用于续查；上一周期仅供类比，不继承其页面/字段/结论。"""
     analysis = session.task_analysis
+    if execution:
+        if analysis is None:
+            return ""
+        # 审批后保留目标、拆分、约束和验收，过期的调查计划不能扩大授权。
+        return "\nCurrent objectives within approval only:\n" + analysis.model_dump_json(
+            exclude={"observations", "investigation", "requires_confirmation"},
+            exclude_defaults=True,
+        ) + "\n"
     historical = False
     if analysis is None:
         for event in reversed(session.events):
@@ -347,6 +346,56 @@ def defer_unresolved_questions(decision: Any) -> Any:
     return deferred
 
 
+def requirement_confirmation_needed(
+    analysis: TaskAnalysis | None, *, confirmed: bool = False,
+) -> bool:
+    """按实际歧义决定是否澄清。需求数量不代表存在分歧，也不授予修改权限。"""
+    return analysis is not None and (
+        (analysis.requires_confirmation and not confirmed)
+        or any(item.open_questions for item in analysis.requirements)
+    )
+
+
+def requirement_confirmation_text(
+    analysis: TaskAnalysis, extra_questions: Sequence[str] = (),
+) -> str:
+    """紧凑复述拆分后的需求，让用户回复继续或输入修改点。"""
+    lines = ["请确认以下需求理解：", "目标：" + analysis.goal]
+    if analysis.expected and analysis.expected != analysis.goal:
+        lines.append("期望：" + analysis.expected)
+    if analysis.requirements:
+        lines.append("需求拆分：")
+        for index, item in enumerate(analysis.requirements, 1):
+            lines.append(f"{index}. {item.requirement}")
+            if item.scope:
+                lines.append("   涉及：" + "；".join(item.scope))
+            if item.acceptance:
+                lines.append("   验收：" + "；".join(item.acceptance))
+            if item.open_questions:
+                lines.append("   待确认：" + "；".join(item.open_questions))
+    else:
+        if analysis.scope:
+            lines.append("范围：" + "；".join(analysis.scope))
+        if analysis.acceptance:
+            lines.append("验收：" + "；".join(analysis.acceptance))
+    item_questions = list(dict.fromkeys(
+        question for item in analysis.requirements for question in item.open_questions
+    ))
+    extra = list(dict.fromkeys(
+        str(question) for question in extra_questions
+        if question and str(question) not in item_questions
+    ))
+    if extra:
+        lines.append("待确认：" + "；".join(extra))
+    if analysis.constraints:
+        lines.append("约束/不做：" + "；".join(analysis.constraints))
+    if item_questions or extra:
+        lines.append("请回复上述待确认点，或直接输入需要修改的地方；确认无误后回复“继续”。")
+    else:
+        lines.append("回复“继续”按此理解推进，或直接输入需要修改的地方。")
+    return "\n".join(lines)
+
+
 def clarification_text(decision: Any) -> str:
     """主对话展示真实缺口和问题，不让问题只留在结构化字段或详情面板。"""
     lines = [decision.message]
@@ -404,37 +453,45 @@ def assessment_progress_text(assessment: WorkflowAssessment | None) -> str:
 
 
 def evidence_catalog(session: Any) -> str:
-    """提供有界引用目录，不把源码、SQL、参数或原始业务行复制进提示词。"""
-    references = []
-    for event in cycle_events(session):
+    """仅索引当前周期的真实读操作。保留来源，避免连续读文件挤掉全部查库证据。"""
+    references = {}
+    for event in reversed(cycle_events(session)):
         data = event.data
-        if event.type.value == "tool_finished" and not data.get("is_error", True):
-            tool = str(data.get("tool_name", "")).casefold()
-            if tool == "read" and data.get("content_sha256"):
-                references.append({"kind": "code", "reference": data.get("path")})
-            elif tool == "bash":
-                references.append(
-                    {
-                        "kind": "validation",
-                        "reference": data.get("tool_use_id"),
-                        "exit_code": data.get("exit_code"),
-                    }
-                )
-        elif event.type.value == "database_queries_executed":
-            references.extend(
-                {"kind": "query", "reference": row.get("query_name", row.get("name")),
-                 "source": ((row.get("source") or {}).get("datasource_id")
-                            or row.get("datasource_id")),
-                 "environment": (row.get("source") or {}).get("environment"),
-                 "stage": data.get("query_stage"), "purpose": str(row.get("purpose") or "")[:120],
-                 "rows": row.get("returned_rows"), "truncated": row.get("truncated")}
-                for row in data.get("queries", [])
-                if row.get("catalog_info") is None
-            )
+        if event.type == EventType.TOOL_FINISHED:
+            if (data.get("is_error", True) or not data.get("content_sha256")
+                    or str(data.get("tool_name", "")).casefold() != "read"):
+                continue
+            project, path = data.get("project_id"), data.get("path")
+            if path:
+                references.setdefault(("code", project, path), {
+                    "kind": "code", "reference": path, "project_id": project,
+                })
+        elif event.type == EventType.DATABASE_QUERIES_EXECUTED and event.actor == "host":
+            for row in reversed(data.get("queries", [])):
+                name = row.get("query_name") or row.get("name")
+                if (not name or row.get("catalog_info") is not None
+                        or row.get("status", "succeeded") != "succeeded"):
+                    continue
+                source = row.get("source") or {}
+                project = row.get("project_id")
+                db = source.get("datasource_id") or row.get("datasource_id")
+                references.setdefault(("query", project, db, name), {
+                    "kind": "query", "reference": name, "project_id": project,
+                    "source": db, "environment": source.get("environment"),
+                    "stage": data.get("query_stage"), "event_id": event.id,
+                    "purpose": str(row.get("purpose") or "")[:120],
+                    "rows": row.get("returned_rows"), "truncated": row.get("truncated"),
+                })
     if not references:
         return ""
+    recent = list(references.values())
+    selected = recent[:12]
+    if len(recent) > 12 and len({item["kind"] for item in selected}) == 1:
+        other = next((item for item in recent[12:] if item["kind"] != selected[0]["kind"]), None)
+        if other:
+            selected[-1] = other
     return (
         "\n<host_evidence_catalog>\n"
-        + json.dumps(references[-12:], ensure_ascii=False)
+        + json.dumps(selected[::-1], ensure_ascii=False, separators=(",", ":"))
         + "\n</host_evidence_catalog>\n"
     )

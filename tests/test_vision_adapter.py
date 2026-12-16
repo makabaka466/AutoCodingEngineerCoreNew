@@ -35,6 +35,7 @@ def vision(tmp_path):
 
 def test_concurrent_models_isolate_environments_and_permissions(tmp_path, vision, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_MODEL", "parent")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "other-provider")
     both_started = Barrier(2)
     reason = _turn(tmp_path)
     reason.model_override = "reason-test"
@@ -49,6 +50,7 @@ def test_concurrent_models_isolate_environments_and_permissions(tmp_path, vision
         assert kwargs["env"]["ANTHROPIC_MODEL"] == model
         if model == "vision-test":
             assert kwargs["env"]["ANTHROPIC_AUTH_TOKEN"] == "fake"
+            assert "ANTHROPIC_API_KEY" not in kwargs["env"]
             assert _option_value(command, "--tools") == "Read"
             assert _option_value(command, "--permission-mode") == "dontAsk"
             rules = command[command.index("--allowedTools") + 1:

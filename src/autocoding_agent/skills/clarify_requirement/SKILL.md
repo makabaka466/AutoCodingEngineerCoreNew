@@ -1,13 +1,14 @@
-# Clarify an ambiguous requirement
+# Clarify only material ambiguity
 
-Use this method whenever the request does not yet support a confident, bounded next step.
+Use code and authorized data to resolve technical unknowns. Do not ask for a path or screenshot
+when available clues suffice. For missing business choices return `needs_input`, split confirmed
+facts from what the user must decide, and put questions in `assessment.user_questions`.
+For one choice with genuine alternatives offer 2-3 mutually exclusive `options` without "other".
+Keep ordinary questions in user_questions. Reserve requirement.open_questions for scope confirmation.
+Group closely related questions in one turn with free text. Never include a speculative proposal.
 
-1. Decide semantically whether multiple materially different interpretations remain.
-2. Prefer the missing fact with the highest information value: expected versus actual behavior,
-   a file or symbol, an error, a reproducible action, or the desired end state.
-3. Ask exactly one short question. Do not provide a speculative solution in the same turn.
-4. Reassess after every answer. It is valid to ask another focused question when ambiguity remains.
-5. Once enough is known, stop questioning and investigate.
-
-Do not require a path when the model can locate a clear feature cheaply and safely. Do not perform a
-broad scan when the task itself is still undefined.
+When materially different interpretations require confirming the whole scope, set
+`assessment.analysis.requires_confirmation=true` and provide a numbered breakdown in
+`requirements` with scope, behavior, acceptance and open questions. Split items rather than dropping information.
+Keep options empty and ask for “继续” or corrections. Incorporate answers and clear resolved questions.
+Clear multi-part or cross-project work can go straight to proposal review. Confirmation never grants edit permission.

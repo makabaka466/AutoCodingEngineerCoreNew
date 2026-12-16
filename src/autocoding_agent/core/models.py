@@ -30,6 +30,7 @@ from autocoding_agent.model.development.outcome import AgentOutcome
 from autocoding_agent.model.development.session import AgentSession
 from autocoding_agent.model.investigation.assessment import (
     CallSummary,
+    RequirementItem,
     TaskAnalysis,
     WorkflowAssessment,
 )

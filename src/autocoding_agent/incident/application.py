@@ -171,6 +171,11 @@ class IncidentApplication:
         if restrict_to_projects(session, allowed_project_ids):
             self._engine.sessions.save(session)
 
+    def update_project_scope(
+        self, session_id: str, preferred_project_ids: list[str],
+    ) -> IncidentOutcome:
+        return self._engine.update_project_scope(session_id, preferred_project_ids)
+
     def send(
         self,
         session_id: str,

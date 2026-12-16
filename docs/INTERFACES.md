@@ -1256,6 +1256,11 @@ Runtime 决策后计数归零。`MAX_SEARCH_REPAIR_ROUNDS=1` 因而约束的是�
 多轮页面查询、源码调查和业务数据查询的整个命令。不可纠正阻断以及同一链的第二次阻断仍直接
 进入失败状态。
 
+白名单外 Bash 命令属于可自动纠正的工具错误，不参与上述共享预算：每轮独立允许
+`MAX_COMMAND_REPAIR_ROUNDS=10` 次纠正；耗尽后关闭本轮后续 Bash 工具（提示词与 `--tools`、
+`--allowedTools` 同步移除），要求模型仅用 Read/Glob/Grep 基于已有证据提交结构化决策或向用户
+确认缺失信息，不因命令拦截暂停整轮对话。
+
 ## 16. 异常附件发送与完成响应
 
 `IncidentAttachmentStore.prepare_for_send(attachment)` 只接受该 Store 隔离根目录中与附件 ID
@@ -1345,15 +1350,17 @@ ProgressEvent 新增可空 assessment_summary；active=False 表示当前没有�
 异常诊断历史保持可查。现有数据库读取、审计、状态、恢复和审批 API 保持原行为。
 
 
-## 20. 阶段精简与耗时日志（0.9.1）
+## 20. 阶段精简与耗时日志
 
 Settings.compact_phase_prompts 默认 true，对应 AUTO_CODING_COMPACT_PHASE_PROMPTS。关闭并重启
 可恢复完整内置方法和异常调查说明；该设置不控制工具权限、审批条件、证据等级或查询预算。
 SkillRegistry 接受同名 keyword-only 参数。IncidentEngine 新增同名可选参数，默认 true；公共
 应用构建器从 Settings 传入。未知自定义工作方法继续发送，外部自定义方法目录整套保留。
 
-run/outcome/session 等公共结果字段未改变。JSON Schema 仅用紧凑 separators 序列化，所有字段、
-类型、描述、约束和默认值均保留；数据库结果的输入 JSON 也仅移除空白。
+run/outcome/session 等公共结果和历史会话格式未改变。开启精简后，传入 Claude Code 的
+JSON Schema 略去宿主回填字段、当前阶段不可用的工具分支、无引用的定义和冗余标题。
+模型仍须返回公开的 call_summary，宿主使用原始 Pydantic 模型校验。关闭开关恢复完整模型字段。
+查询结果会附上事件、项目及数据源标识，供模型区分同名查询。
 
 observed CLI 日志 runtime_timing 的 metrics 包含：
 

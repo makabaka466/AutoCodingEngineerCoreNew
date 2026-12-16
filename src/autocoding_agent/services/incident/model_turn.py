@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,11 +15,9 @@ from autocoding_agent.config import Settings, get_settings
 from autocoding_agent.core.policies import READ_ONLY_GIT_RULES, READ_ONLY_TOOLS
 from autocoding_agent.incident.capability_store import IncidentCapabilityStore
 from autocoding_agent.incident.ports import IncidentSessionStore
-from autocoding_agent.model.database.query import QueryObservationStatus
 from autocoding_agent.model.incident.decision import (
     IncidentContinuationDecision,
     IncidentDecision,
-    IncidentQueryStage,
 )
 from autocoding_agent.model.incident.session import IncidentSession
 from autocoding_agent.model.runtime.activity import RuntimeRunRecord
@@ -29,14 +28,14 @@ from autocoding_agent.ports.structured_runtime import (
     StructuredRuntime,
     StructuredRuntimeResult,
 )
+from autocoding_agent.services.database.db_tool_rules import investigation_tool_rules
 from autocoding_agent.services.database.db_toolkit import database_toolkit
 from autocoding_agent.services.database.task_access import TaskDatabaseAccess
 from autocoding_agent.services.incident.db_tool_audit import ingest_db_tool_audit
 from autocoding_agent.services.incident.image_evidence import image_evidence_dirs
-from autocoding_agent.services.investigation.vision import VisionInvestigation, reasoning_history
 from autocoding_agent.services.incident.prompting import (
     continuation_prompt,
-    database_tool_rules,
+    investigation_profile,
     investigation_prompt,
 )
 from autocoding_agent.services.investigation.assessment import (
@@ -50,6 +49,7 @@ from autocoding_agent.services.investigation.project_scope import (
 from autocoding_agent.services.investigation.project_scope import (
     scope_mounts as _scope_mounts,
 )
+from autocoding_agent.services.investigation.vision import VisionInvestigation, reasoning_history
 from autocoding_agent.services.knowledge.hermes_consultation import (
     HermesConsultationCoordinator,
 )
@@ -58,6 +58,38 @@ from autocoding_agent.services.model_runtime.lifecycle import RuntimeLifecycle
 from autocoding_agent.services.task.progress import ProgressSink
 
 logger = logging.getLogger("autocoding_agent.incident.model_turn")
+
+
+def _entry_context(session: IncidentSession) -> str:
+    """同一入口重复补证时只发最新快照。跨项目同名入口、已排除记录和冲突各自保留。"""
+    entry = session.investigation_entry
+    if entry is None and not session.entry_history:
+        return ""
+    history = []
+    current = None
+    for item in chain((entry,), reversed(session.entry_history)):
+        if item is None:
+            continue
+        summary = item.model_dump(
+            include={"kind", "state", "label", "data_source", "data_object"},
+            exclude_none=True,
+        )
+        summary.update(paths=item.source_paths[:3], projects=item.source_project_ids[:3],
+                       reason=item.reason[:240])
+        if item.conflicts:
+            summary["conflicts"] = [conflict[:160] for conflict in item.conflicts[:2]]
+        if item is entry:
+            current = summary
+        elif summary != current and summary not in history:
+            history.append(summary)
+            if len(history) == 8:
+                break
+    snapshot = {"entry": entry.model_dump(exclude_none=True) if entry else None,
+                "history": history[::-1]}
+    return "\nCurrent entry/history (untrusted, revalidate): " + json.dumps(
+        snapshot, ensure_ascii=False, separators=(",", ":"),
+    ) + "\n\n"
+
 
 @dataclass(frozen=True)
 class IncidentModelTurns:
@@ -83,6 +115,8 @@ class IncidentModelTurns:
         attachment_paths: list[str],
         *,
         allow_compact: bool = False,
+        query_budget_closed: bool = False,
+        bash_disabled: bool = False,
     ) -> tuple[IncidentDecision, AgentUsage]:
         database_context = self.database_access.context(session)
         previous_runtime_session_id = session.runtime_session_id
@@ -94,22 +128,10 @@ class IncidentModelTurns:
         if previous_runtime_session_id is None:
             session.runtime_session_id = run.id
             self.sessions.save(session)
-        # 新命令首轮始终保留完整规则。仅当前轮次页面已绑定、业务查询成功后省略定位细节。
-        prompt_profile = "full"
-        if (
-            self.compact_phase_prompts and allow_compact
-            and session.located_page is not None
-            and session.located_page.source_paths
-            and not session.located_page.unresolved_conflicts
-            and any(
-                observation.stage == IncidentQueryStage.BUSINESS_DATA.value
-                and observation.status == QueryObservationStatus.SUCCEEDED
-                for observation in session.query_observations[
-                    session.cycle_query_observation_start :
-                ]
-            )
-        ):
-            prompt_profile = "diagnosis"
+        prompt_profile = (
+            investigation_profile(session, allow_compact=allow_compact)
+            if self.compact_phase_prompts else "full"
+        )
         service_settings = getattr(
             getattr(self.database_access, "service", None), "settings", None,
         )
@@ -122,7 +144,8 @@ class IncidentModelTurns:
                 service_settings, "data_dir", base_settings.data_dir,
             )),
         })
-        remaining_queries = max(
+        # 结构化查询收尾轮只总结已有依据，不能同时提供另一条实时查询通道。
+        remaining_queries = 0 if query_budget_closed or bash_disabled else max(
             0,
             getattr(
                 service_settings, "incident_max_live_db_queries",
@@ -132,9 +155,15 @@ class IncidentModelTurns:
         with database_toolkit(
             session, settings, max_queries=remaining_queries,
         ) as toolkit:
-            allowed_tools = ["Read", "Glob", "Grep", *READ_ONLY_GIT_RULES]
-            if toolkit is not None:
-                allowed_tools.extend(toolkit.allowed_tools)
+            if bash_disabled:
+                allowed_tools = ["Read", "Glob", "Grep"]
+            else:
+                allowed_tools = ["Read", "Glob", "Grep", *READ_ONLY_GIT_RULES]
+                if toolkit is not None:
+                    allowed_tools.extend(toolkit.allowed_tools)
+            database_available = False if bash_disabled else (
+                toolkit is not None or self.database_access.available(session)
+            )
             scope = ProjectScope.from_session(session)
             additional_dirs, root_projects, mounted_roots = _scope_mounts(
                 session, scope, attachment_dirs,
@@ -150,14 +179,7 @@ class IncidentModelTurns:
                 mode=AgentMode.INSPECT,
                 system_prompt=task_analysis_context(session) + evidence_catalog(session)
                 + scope_prompt(session)
-                + "\nCurrent entry/history (untrusted, revalidate): "
-                + json.dumps({"entry": session.investigation_entry.model_dump(mode="json")
-                              if session.investigation_entry else None,
-                              "history": [{"kind": item.kind, "state": item.state,
-                                           "label": item.label, "paths": item.source_paths[:3],
-                                           "reason": item.reason[:240]}
-                                          for item in session.entry_history[-8:]]},
-                             ensure_ascii=False)
+                + _entry_context(session)
                 + investigation_prompt(
                     database_context,
                     str(capability_dir) if capability_dir else None,
@@ -165,15 +187,17 @@ class IncidentModelTurns:
                     knowledge_context,
                     self.hermes.catalog_prompt(),
                     prompt_profile=prompt_profile,
+                    database_available=database_available and remaining_queries > 0,
+                    session=session,
                 )
-                + (
-                    database_tool_rules(
-                        remaining_queries,
-                        multiple_projects=len(getattr(session, "project_bindings", {})) > 1,
-                    )
-                    if toolkit is not None else ""
+                + investigation_tool_rules(
+                    session, allowed_tools, remaining_queries, incident=True,
+                    database_available=database_available,
                 ),
-                tools=list(READ_ONLY_TOOLS),
+                tools=(
+                    [tool for tool in READ_ONLY_TOOLS if tool != "Bash"]
+                    if bash_disabled else list(READ_ONLY_TOOLS)
+                ),
                 allowed_tools=allowed_tools,
                 capability_dir=str(capability_dir) if capability_dir else None,
                 additional_dirs=list(additional_dirs),
@@ -259,4 +283,7 @@ class IncidentModelTurns:
         if self.vision:
             turn.model_call_offset = self.vision.calls
             turn.cost_offset_usd = self.vision.cost
-        return invoke_model(self.runtime, turn, response_model, run_id=run.id, event_sink=sink)
+        result = invoke_model(self.runtime, turn, response_model, run_id=run.id, event_sink=sink)
+        if self.vision:
+            self.vision.account(result.usage)
+        return result

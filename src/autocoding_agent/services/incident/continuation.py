@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 
-from autocoding_agent.incident_attachments import IncidentAttachmentError, validate_attachments
 from autocoding_agent.model.conversation.message import ChatMessage, MessageAttachment, MessageRole
 from autocoding_agent.model.incident.decision import (
     IncidentCompletionKind,
@@ -19,7 +18,7 @@ from autocoding_agent.model.runtime.turn import AgentUsage
 from autocoding_agent.model.task.event import AgentEvent, EventType
 from autocoding_agent.model.task.state import AgentCommand
 from autocoding_agent.services.model_runtime.lifecycle import RuntimeLifecycle, merge_usage
-from autocoding_agent.services.task.recovery_context import public_message_text
+from autocoding_agent.services.task.recovery_context import unread_materials
 
 
 def reopen_completed_cycle(
@@ -141,7 +140,7 @@ def record_reinvestigation(
         reason=None,
         command_id=command_id,
         runtime_session_id=run.runtime_session_id,
-        call_summary=route.call_summary, model_message=route.message,
+        call_summary=route.call_summary, model_message=route.message, usage=usage,
     )
     session.last_usage = merge_usage(session.last_usage, usage)
     session.events.append(
@@ -212,32 +211,5 @@ def continuation_answer(
 def unread_incident_materials(
     session: IncidentSession, current_attachments: list[MessageAttachment],
 ) -> tuple[str, list[MessageAttachment]]:
-    """取出已保存但此周期还未收到模型决定的材料。当前用户消息已另行入库。"""
-    boundary = next((event.created_at for event in reversed(session.events)
-                     if event.type in {EventType.RUNTIME_FINISHED, EventType.TASK_REOPENED}), None)
-    lines = []
-    retained = {}
-    for item in reversed(session.messages[:-1]):
-        if boundary is not None and item.created_at <= boundary:
-            break
-        if item.role == MessageRole.USER:
-            text = public_message_text(session, item)
-            if text not in {"继续", "重新调查"} and item is not session.messages[0]:
-                lines.append(text)
-            for attachment in item.attachments:
-                retained.setdefault(attachment.id, attachment)
-    # 新提交的材料排在前面，保留其图号和授权。每个模型回合最多读取五个附件。
-    files = {item.id: item for item in current_attachments}
-    for key, item in retained.items():
-        if key in files:
-            continue
-        # 历史附件可能被移走。保留缺口提示，仍处理用户本次提交的可用材料。
-        try:
-            files[key] = validate_attachments([item])[0]
-        except IncidentAttachmentError:
-            lines.insert(0, f"先前的附件 {item.name} 已不可读，必要时请用户重新提供。")
-    selected = list(files.values())
-    text = "\n".join(reversed(lines))
-    if len(selected) > 5:
-        text += "\n此轮附件已满，以下历史附件未读入：" + "、".join(f.name for f in selected[5:])
-    return text, selected[:5]
+    """保留诊断恢复入口，首轮问题由只读诊断摘要提供。"""
+    return unread_materials(session, current_attachments, incident=True)

@@ -459,6 +459,8 @@ class DesktopClient:
         }
         self._pending_attachments: list[MessageAttachment] = []
         self._resume_draft: tuple[str, list[MessageAttachment], int] | None = None
+        # 忙碌时输入的待发消息：本轮结束后自动发送，不丢用户输入。
+        self._queued_message = ""
 
         self.workspace_var = tk.StringVar(
             value=workspace_state.config.path if workspace_state.config else ""
@@ -772,6 +774,7 @@ class DesktopClient:
             open_projects=self._open_project_picker,
             leave_projects=self._schedule_project_picker_close,
         )
+        self.clarify_frame = composer.clarify_frame
         self.attachment_frame = composer.attachment_frame
         self.attachment_tiles = composer.attachment_tiles
         self.composer_panel = composer.composer_panel
@@ -1489,8 +1492,8 @@ class DesktopClient:
         self.projects = self.workspace_service.list_projects()
         area_id = self._flow_areas[self.flow]
         candidates = self._area_candidates(area_id) if area_id else self.projects
-        if self.flow == FlowKind.INCIDENT and area_id:
-            # 异常流程在区域内调查多个项目，主项目由优先顺序决定。
+        if area_id:
+            # 区域流程在区域内调查多个项目，主项目由优先顺序决定。
             preferred = self._flow_preferred[self.flow]
             project = next(
                 (item for item in candidates if item.id in preferred),
@@ -1638,11 +1641,20 @@ class DesktopClient:
         return session
 
     def _project_multi_select(self, session=None) -> bool:
-        if isinstance(session, IncidentSession):
+        if isinstance(session, (AgentSession, IncidentSession)):
             return bool(session.area_id)
-        if isinstance(session, AgentSession):
+        return bool(self._flow_areas[self.flow])
+
+    def _project_scope_editable(self, session=None) -> bool:
+        if self._busy:
             return False
-        return self.flow == FlowKind.INCIDENT and bool(self._flow_areas[self.flow])
+        if self.session_id is None:
+            return True
+        session = session if session is not None else self._current_session()
+        return bool(
+            isinstance(session, (AgentSession, IncidentSession))
+            and getattr(session, "area_id", None)
+        )
 
     def _project_candidates(self) -> list:
         area = self._current_area()
@@ -1651,7 +1663,8 @@ class DesktopClient:
     def _project_picker_state(self) -> ProjectPickerState:
         area = self._current_area()
         session = self._current_session()
-        locked = self.session_id is not None or self._busy
+        editable = self._project_scope_editable(session)
+        locked = not editable
         multi = self._project_multi_select(session)
         candidates = self._project_candidates()
         candidate_ids = {item.id for item in candidates}
@@ -1681,8 +1694,12 @@ class DesktopClient:
             ))
         if locked and isinstance(session, IncidentSession) and session.area_id:
             footer = self._session_scope_summary(session)
+        elif locked and self._busy:
+            footer = "任务执行中；结束后可调整优先项目。"
         elif locked:
-            footer = "本会话已锁定项目；切换历史会话或新建对话后可修改。"
+            footer = "本会话主项目已固定；新建对话后可切换项目或区域。"
+        elif multi and self.session_id is not None:
+            footer = f"优先 {len(preferred)}/{len(candidates)} 个项目 · 修改作用于下一轮"
         elif multi:
             footer = f"已优先选择 {len(preferred)} / {len(candidates)} 个项目"
         elif not candidates:
@@ -1719,6 +1736,31 @@ class DesktopClient:
         row = next((item for item in state.rows if item.key == key), None)
         if row is None:
             return
+        session = self._current_session()
+        if (
+            self.session_id is not None
+            and isinstance(session, (AgentSession, IncidentSession))
+        ):
+            if not self._project_multi_select(session):
+                return
+            if key == PROJECT_AUTO_KEY:
+                selected: list[str] = []
+            else:
+                chosen = {
+                    project_id for project_id in session.preferred_project_ids
+                    if project_id != key
+                }
+                if not row.checked:
+                    chosen.add(key)
+                order = {
+                    project.id: index
+                    for index, project in enumerate(self._project_candidates())
+                }
+                selected = sorted(
+                    chosen, key=lambda project_id: order.get(project_id, len(order)),
+                )
+            self._update_project_scope(selected)
+            return
         if key == PROJECT_AUTO_KEY:
             self._flow_preferred[self.flow] = []
         elif self._project_multi_select():
@@ -1738,12 +1780,38 @@ class DesktopClient:
         self._refresh_project_options()
         self._sync_controls()
 
+    def _update_project_scope(self, preferred_project_ids: list[str]) -> None:
+        session_id = self.session_id
+        if session_id is None or self._busy:
+            return
+        application = self._active_application()
+        try:
+            outcome = application.update_project_scope(
+                session_id, list(dict.fromkeys(preferred_project_ids)),
+            )
+            session = application.get_session(outcome.session_id)
+        except Exception as exc:
+            logger.warning(
+                "desktop_project_scope_update_failed session_id=%s error=%s",
+                session_id, exc,
+            )
+            self.status_var.set(f"更新项目范围失败：{exc}")
+            if self._project_picker is not None:
+                self._project_picker.refresh()
+            return
+        self._render_active_session(session)
+        self._update_open_histories(session)
+        if session.task_state not in {TaskState.PAUSED, TaskState.RECOVERY_REQUIRED}:
+            self.status_var.set("项目优先范围已更新，将作用于下一轮调查。")
+        if self._project_picker is not None and self._project_picker.visible:
+            self._project_picker.refresh()
+
     def _refresh_project_chip(self) -> None:
         chip = getattr(self, "project_chip", None)
         if chip is None:
             return
         session = self._current_session()
-        locked = self.session_id is not None or self._busy
+        locked = not self._project_scope_editable(session)
         multi = self._project_multi_select(session)
         names = {project.id: project.name for project in self.projects}
         if isinstance(session, (AgentSession, IncidentSession)):
@@ -1845,6 +1913,7 @@ class DesktopClient:
         self._displayed_session = None
         self._sync_model_shortcut()
         self.token_var.set("")
+        self._render_clarify_options(None)
         self._restore_analysis(None)
         self._show_incident_details = False
         self.incident_actions.grid_remove()
@@ -1878,6 +1947,7 @@ class DesktopClient:
         self._displayed_session = session
         self._sync_model_shortcut()
         self._set_token_count(session.last_usage)
+        self._render_clarify_options(session)
         self.incident_actions.grid_remove()
         self.transcript.tag_configure("assistant_message", spacing1=7, spacing3=9)
         self.remediation_button.grid_remove()
@@ -1962,11 +2032,17 @@ class DesktopClient:
                 self.status_var.set("任务执行失败，可以补充信息重试或新建任务。")
         self._sync_controls()
         self._present_session_state(session)
+        if session.awaiting_requirement_confirmation:
+            self.status_var.set("请确认需求拆分；回复“继续”或输入需要修改的地方。")
+            self.prompt_placeholder.configure(
+                text="回复“继续”确认需求，或输入需要修改的地方…"
+            )
 
     def _render_incident_session(self, session: IncidentSession, *, refresh_analysis=True) -> None:
         self._displayed_session = session
         self._sync_model_shortcut()
         self._set_token_count(session.last_usage)
+        self._render_clarify_options(session)
         self.incident_actions.grid()
         self.transcript.tag_configure("assistant_message", spacing1=2, spacing3=3)
         entries: list[tuple[str, str]] = []
@@ -2670,10 +2746,72 @@ class DesktopClient:
             on_changed=self._refresh_overview,
         )
 
+    def _render_clarify_options(self, session) -> None:
+        """模型请求澄清且有候选答复时，渲染可点选按钮和自由输入框。"""
+
+        frame = self.clarify_frame
+        for child in frame.winfo_children():
+            child.destroy()
+        decision = getattr(session, "last_decision", None)
+        status = getattr(decision, "status", None)
+        options = list(getattr(decision, "options", None) or [])
+        asking = str(getattr(status, "value", status)) == "needs_input"
+        if not asking or not options:
+            frame.grid_remove()
+            return
+        for index, text in enumerate(options[:3], 1):
+            label = " ".join(str(text).split())
+            if len(label) > 40:
+                label = label[:39] + "…"
+            tk.Button(
+                frame, text=f"{index}. {label}",
+                command=lambda value=text: self._answer_clarify(value),
+                relief="flat", borderwidth=0, bg=COLORS["surface"], fg=COLORS["text"],
+                activebackground=COLORS["panel_hover"], cursor="hand2",
+                font=("Microsoft YaHei UI", 9), padx=10, pady=4,
+            ).pack(side="left", padx=(10, 6), pady=6)
+        entry = tk.Entry(
+            frame, bg=COLORS["input"], fg=COLORS["text"], relief="flat", borderwidth=0,
+            font=("Microsoft YaHei UI", 9), insertbackground=COLORS["text"],
+        )
+        entry.pack(side="left", fill="x", expand=True, padx=(4, 10), pady=8, ipady=3)
+        entry.bind("<Return>", lambda _event: self._answer_clarify(entry.get()))
+        frame.grid()
+
+    def _answer_clarify(self, value: str) -> None:
+        text = " ".join(str(value).split())
+        if not text:
+            return
+        self.prompt_input.delete("1.0", "end")
+        self.prompt_input.insert("1.0", text)
+        self._hide_prompt_placeholder()
+        self._send_message()
+
+    def _flush_queued_message(self) -> None:
+        """本轮结束后把排队消息填回输入框并发送。"""
+
+        if self._busy or not self._queued_message:
+            return
+        if self._closed or self._close_after_stop:
+            return
+        text, self._queued_message = self._queued_message, ""
+        self.prompt_input.delete("1.0", "end")
+        self.prompt_input.insert("1.0", text)
+        self._hide_prompt_placeholder()
+        self._send_message()
+
     def _send_message(
         self, *, recovery_action: RecoveryAction = RecoveryAction.READ_ONLY_INSPECT,
     ) -> None:
         if self._busy:
+            # 输入框始终可用：忙碌时改为排队，本轮结束后自动发出，绝不静默丢弃。
+            queued = self.prompt_input.get("1.0", "end-1c").strip()
+            if not queued and not self._pending_attachments:
+                return
+            self._queued_message = queued
+            self.prompt_input.delete("1.0", "end")
+            self._restore_prompt_placeholder()
+            self.status_var.set("已排队，当前步骤结束后自动发送。")
             return
         message = self.prompt_input.get("1.0", "end-1c").strip()
         attachments = list(self._pending_attachments)
@@ -2855,6 +2993,8 @@ class DesktopClient:
             self.task_title_var.set(self._pending_history_title[:60])
         self._history_failed = False
         action_label = "重新调查" if recovery_action == RecoveryAction.REPLAN else "继续"
+        # 用户已提交答复，旧的澄清选项立即收起，等新决策返回后再决定是否显示。
+        self._render_clarify_options(None)
         self._append_optimistic_user_message(message or action_label, attachments)
         self._update_open_histories()
         self._run_in_background(operation,
@@ -3355,6 +3495,8 @@ class DesktopClient:
                     continue
                 self._set_busy(False)
                 resume_draft, self._resume_draft = self._resume_draft, None
+                # 渲染完本轮结果后再发送排队消息，避免与当前结果处理交错。
+                self.root.after(50, self._flush_queued_message)
                 if kind == "success":
                     outcome = payload
                     if self.flow == FlowKind.DEVELOPMENT and not isinstance(outcome, AgentOutcome):
@@ -3742,10 +3884,15 @@ class DesktopClient:
         self.area_combo.configure(
             state="readonly" if (not area_locked and can_start_new) else "disabled",
         )
-        self.project_chip.set_state(
-            "locked" if area_locked else ("normal" if can_start_new else "disabled"),
-        )
-        self.prompt_input.configure(state="normal" if can_send else "disabled")
+        if self._busy:
+            chip_state = "locked"
+        elif self._project_scope_editable(session):
+            chip_state = "normal" if can_start_new else "disabled"
+        else:
+            chip_state = "locked"
+        self.project_chip.set_state(chip_state)
+        # 输入框始终保持可编辑：执行中提交的消息会排队，而不是被禁用或丢弃。
+        self.prompt_input.configure(state="normal")
         self.send_button.configure(state="normal" if can_send else "disabled")
         self.git_sync_button.configure(state="disabled" if self._busy else "normal")
         can_publish = (not self._busy and isinstance(session, AgentSession)

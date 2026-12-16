@@ -189,3 +189,25 @@ def test_transition_rules_cover_every_task_state_once() -> None:
     assert all(isinstance(rule, TransitionRule) for rule in rules)
     assert {rule.source for rule in rules} == set(TaskState)
     assert len({rule.source for rule in rules}) == len(rules)
+
+
+def test_verifying_can_request_another_verification_approval(tmp_path: Path) -> None:
+    """验证阶段模型再次申请验证命令时，应回到等待验证审批而不是抛非法迁移。"""
+
+    session = _session(tmp_path)
+    machine = AgentStateMachine()
+    for state in (
+        TaskState.INSPECTING,
+        TaskState.WAITING_MODIFY_APPROVAL,
+        TaskState.IMPLEMENTING,
+        TaskState.WAITING_VERIFY_APPROVAL,
+        TaskState.VERIFYING,
+    ):
+        machine.transition(session, state, reason="advance")
+
+    machine.transition(
+        session, TaskState.WAITING_VERIFY_APPROVAL,
+        reason="The model asked to run another approved verification command.",
+    )
+
+    assert session.task_state == TaskState.WAITING_VERIFY_APPROVAL

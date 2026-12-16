@@ -194,6 +194,7 @@ class ClaudeModelSetupService:
         endpoint: str,
         model: str,
         api_key: str,
+        allow_initial_binding: bool = False,
     ) -> dict[str, str]:
         """保存和独立探测共用相同的程序、服务地址和密钥校验。"""
 
@@ -215,6 +216,13 @@ class ClaudeModelSetupService:
         api_key = api_key.strip()
         if not api_key and not existing_key:
             raise ModelSetupError("请输入 API Key。")
+        if not api_key:
+            # 仅旧版保存接口允许首次为已有密钥绑定地址。设置页和测试以展示的默认地址为准。
+            saved_endpoint = self.environment.get("ANTHROPIC_BASE_URL")
+            if not saved_endpoint and not allow_initial_binding:
+                saved_endpoint = DEFAULT_ENDPOINT
+            if saved_endpoint and endpoint != saved_endpoint.strip().rstrip("/"):
+                raise ModelSetupError("API 地址已变更，请输入该地址的密钥。")
 
         values = {
             "AUTO_CODING_CLAUDE_COMMAND": installation.command,
@@ -238,6 +246,7 @@ class ClaudeModelSetupService:
         """旧调用方省略识图模型时保留配置，设置页显式传空则回到单模型。"""
         values = self._validated_provider(
             command=command, endpoint=endpoint, model=model, api_key=api_key,
+            allow_initial_binding=vision_model is None,
         )
         if vision_model is not None:
             values["AUTO_CODING_VISION_MODEL"] = vision_model.strip()
@@ -259,9 +268,6 @@ class ClaudeModelSetupService:
             command=command, endpoint=endpoint, model=model, api_key=api_key,
         )
         endpoint = values["ANTHROPIC_BASE_URL"]
-        saved_endpoint = self.environment.get("ANTHROPIC_BASE_URL") or DEFAULT_ENDPOINT
-        if not api_key.strip() and endpoint != saved_endpoint.rstrip("/"):
-            raise ModelSetupError("API 地址已变更，请输入该地址的密钥后测试。")
         token = values.get("ANTHROPIC_AUTH_TOKEN") or self.environment.get("ANTHROPIC_AUTH_TOKEN")
         model = values["ANTHROPIC_MODEL"]
         environment = {

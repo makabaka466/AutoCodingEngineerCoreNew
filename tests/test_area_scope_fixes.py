@@ -500,6 +500,35 @@ def test_write_scope_mounts_only_approved_projects(tmp_path):
     assert str(third.resolve()) not in mounted
 
 
+def test_write_scope_mounts_keep_approved_projects_before_attachments(tmp_path):
+    from autocoding_agent.services.investigation.project_scope import write_scope_mounts
+
+    first, second = tmp_path / "one", tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    attachments = [tmp_path / f"attach-{index}" for index in range(5)]
+    for folder in attachments:
+        folder.mkdir()
+    session = SimpleNamespace(
+        workspace=str(first),
+        authorized_roots=[str(first), str(second)],
+        project_roots={"ace-one": str(first), "ace-two": str(second)},
+        events=[],
+    )
+    scope = ProjectScope.from_session(session)
+
+    additional, root_projects, mounted = write_scope_mounts(
+        session, scope, ["ace-two"], [str(folder) for folder in attachments],
+    )
+
+    assert str(second.resolve()) in additional
+    assert str(second.resolve()) in mounted
+    assert root_projects[str(second.resolve())] == "ace-two"
+    assert len(additional) == 5
+    assert all(str(folder.resolve()) in additional for folder in attachments[:4])
+    assert not session.events
+
+
 def test_multi_project_report_marks_partial_completion(tmp_path):
     from autocoding_agent.model.approval.proposal import (
         ApprovalRequest,

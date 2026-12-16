@@ -98,11 +98,21 @@ class AgentSession(BaseModel):
         default=0, ge=0,
         description="本条命令内只读查询失败后自动纠正的次数；历史会话为空视为 0。",
     )
+    db_tool_query_calls: int = Field(
+        default=0, ge=0,
+        description="本会话通过 ace-db 只读工具执行的成功查询数；用于限制工具查询总量。",
+    )
     replan_rounds: int = 0
     cycle_number: int = Field(default=1, ge=1)
     cycle_objective: str | None = None
     task_analysis: TaskAnalysis | None = Field(
         default=None, description="本周期任务理解与调查计划；随快照保存，不作为审批依据。"
+    )
+    requirements_confirmed: bool = Field(
+        default=False, description="用户是否已回复需求拆分确认；新工作周期重置。",
+    )
+    awaiting_requirement_confirmation: bool = Field(
+        default=False, description="当前是否等待用户确认或修改需求拆分。",
     )
     cycle_query_observation_start: int = Field(default=0, ge=0)
     cycle_hermes_observation_start: int = Field(default=0, ge=0)

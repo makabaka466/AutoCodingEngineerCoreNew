@@ -3,12 +3,17 @@
 from types import SimpleNamespace
 
 import pytest
-from test_agent_flows import ScriptedRuntime
+from test_agent_flows import ScriptedRuntime, _approval
 from test_incident_flow import ScriptedStructuredRuntime
 
 from autocoding_agent.application import build_application
 from autocoding_agent.config import Settings
-from autocoding_agent.core.models import AgentDecision, AgentSession, AgentStatus
+from autocoding_agent.core.models import (
+    AgentDecision,
+    AgentSession,
+    AgentStatus,
+    ApprovalScope,
+)
 from autocoding_agent.database_models import DataQuery, QueryResult
 from autocoding_agent.datasource_models import DataSourceDefinition, ProjectDataSources
 from autocoding_agent.datasources import DataSourceService, TaskDatabaseAccess
@@ -67,10 +72,80 @@ def catalog(tmp_path, monkeypatch):
     return service, calls, credentials
 
 
+def test_development_inspect_exposes_the_controlled_ace_db_tool(catalog, tmp_path):
+    """开发只读调查也必须能用受控 ace-db 工具，而不是只能提交查询计划。"""
+    service, _calls, _credentials = catalog
+    runtime = ScriptedRuntime(
+        AgentDecision(status=AgentStatus.NEEDS_INPUT, message="请补充订单号"),
+    )
+    app = build_application(service.settings, runtime=runtime)
+    app._engine.capabilities.knowledge_root = None
+
+    app.start(tmp_path, "核对业务数据", "project-a")
+
+    turn = runtime.turns[0]
+    assert "Bash(ace-db:*)" in turn.allowed_tools
+    assert "ace-db" in turn.environment.get("PATH", "")
+    assert turn.environment.get("ACE_DB_BINDING", "").endswith("binding.json")
+    assert "ace-db sources" in turn.system_prompt
+
+
+def test_development_write_phase_does_not_expose_ace_db(catalog, tmp_path):
+    """ ace-db 只在只读调查阶段注入，写阶段不开放数据库能力。"""
+    service, _calls, _credentials = catalog
+    runtime = ScriptedRuntime(
+        _approval(ApprovalScope.MODIFY),
+        AgentDecision(status=AgentStatus.COMPLETED, message="已完成。", changed_files=[]),
+    )
+    app = build_application(service.settings, runtime=runtime)
+    app._engine.capabilities.knowledge_root = None
+    pending = app.start(tmp_path, "核对业务数据", "project-a")
+    app.approve(pending.session_id)
+
+    assert "Bash(ace-db:*)" in runtime.turns[0].allowed_tools
+    assert "ACE_DB_BINDING" not in runtime.turns[1].environment
+    assert "ace-db" not in runtime.turns[1].system_prompt
+    assert "ds-business" not in runtime.turns[1].system_prompt
+
+
 def query(source=None):
     return DataQuery(
         name="lookup", purpose="核对数据", sql="SELECT id FROM dbo.orders", datasource_id=source
     )
+
+
+@pytest.mark.parametrize("incident", [True, False])
+def test_budget_summary_cannot_switch_to_the_live_database_tool(catalog, tmp_path, incident):
+    service, calls, _ = catalog
+    settings = service.settings.model_copy(update={
+        "database_max_query_rounds": 1, "incident_max_page_query_rounds": 1,
+    })
+    if incident:
+        request = IncidentDecision(
+            status="query_required", message="定位页面", query_stage="page_lookup",
+            queries=[query()],
+        )
+        runtime = ScriptedStructuredRuntime([
+            request, request.model_copy(deep=True),
+            IncidentDecision(status="needs_input", message="需要入口", question="是哪一页？"),
+        ])
+        app = build_incident_application(settings, runtime=runtime)
+    else:
+        request = AgentDecision(status="query_required", message="核对", queries=[query()])
+        runtime = ScriptedRuntime(
+            request, request.model_copy(deep=True),
+            AgentDecision(status="completed", message="暂时只能确认第一项"),
+        )
+        app = build_application(settings, runtime=runtime)
+    app._engine.capabilities.knowledge_root = None
+    app.start(tmp_path, "核对保存入口", project="project-a")
+    assert len(calls) == 1
+    assert "Bash(ace-db:*)" in runtime.turns[0].allowed_tools
+    summary = runtime.turns[-1]
+    assert "budget exhausted" in summary.system_prompt
+    assert "Bash(ace-db:*)" not in summary.allowed_tools
+    assert "ACE_DB_BINDING" not in summary.environment
+    assert "ace-db sources" not in summary.system_prompt
 
 
 def test_defaults_and_explicit_sources_are_routed_with_provenance(catalog):
