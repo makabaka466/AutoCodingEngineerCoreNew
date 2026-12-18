@@ -164,7 +164,39 @@ def test_development_reviews_one_image_then_resumes_approved_work(settings, tmp_
     changed = settings.model_copy(update={
         "claude_model": "other-reason", "vision_model": "other-vision",
     })
-    resumed = VisionRuntime(changed, _completed(changed=True))
+    class WritingVisionRuntime(VisionRuntime):
+        def run_observed(self, turn, run_id, event_sink):
+            result = self.run(turn)
+            if turn.mode == AgentMode.IMPLEMENT:
+                for index, path in enumerate(result.decision.changed_files):
+                    target = Path(turn.workspace) / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("updated\n", encoding="utf-8")
+                    for kind in (RuntimeEventKind.TOOL_STARTED, RuntimeEventKind.TOOL_FINISHED):
+                        event_sink(RuntimeActivity(
+                            run_id=run_id, kind=kind, summary="写文件", tool_name="Edit",
+                            tool_use_id=f"edit-{index}",
+                            data={"path": path, "is_error": False},
+                        ))
+                    for kind in (RuntimeEventKind.TOOL_STARTED, RuntimeEventKind.TOOL_FINISHED):
+                        event_sink(RuntimeActivity(
+                            run_id=run_id, kind=kind, summary="读取核对", tool_name="Read",
+                            tool_use_id=f"read-{index}",
+                            data={"path": path, "is_error": False},
+                        ))
+                from autocoding_agent.core.models import (
+                    ImplementationReview,
+                    RequirementReview,
+                )
+                result.decision.implementation_review = ImplementationReview(requirements=[
+                    RequirementReview(
+                        change_id="R1", status="satisfied",
+                        evidence_paths=list(result.decision.changed_files),
+                    )
+                ])
+            return result
+
+    resumed = WritingVisionRuntime(changed, _completed(changed=True))
     restarted = build_application(changed, runtime=resumed)
     finished = restarted.approve(pending.session_id)
     assert finished.task_state == TaskState.COMPLETED, finished.message

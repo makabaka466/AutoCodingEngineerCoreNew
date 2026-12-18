@@ -7,7 +7,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from autocoding_agent.adapters.claude_code import _stream_activities
-from autocoding_agent.core.models import AgentDecision, AgentMode, RuntimeResult
+from autocoding_agent.core.models import (
+    AgentDecision,
+    AgentMode,
+    ImplementationReview,
+    RequirementReview,
+    RuntimeResult,
+)
 from autocoding_agent.model.approval.proposal import ApprovalRequest, ChangeProposal, ProposedChange
 from autocoding_agent.model.database.query import DataQuery
 from autocoding_agent.model.investigation.assessment import WorkflowAssessment, WorkflowEvidence
@@ -56,11 +62,20 @@ class AreaDevelopmentRuntime:
                 source = repair.read_text(encoding="utf-8")
                 assert source.count(old) == 1
                 repair.write_text(source.replace(old, new), encoding="utf-8")
+            with _tool(turn, run_id, event_sink, "Read", "read-repair",
+                       {"file_path": str(repair)}):
+                assert new in repair.read_text(encoding="utf-8")
             decision = AgentDecision(
                 status="approval_required", message="修改已完成，申请运行 B 的业务验证。",
                 changed_files=[repair.name],
                 approval=ApprovalRequest(scope="verify", reason="验证同一 SN 的其他行不受影响。",
                                          proposed_actions=[command]),
+                implementation_review=ImplementationReview(requirements=[
+                    RequirementReview(
+                        change_id="R1", status="satisfied",
+                        evidence_paths=[repair.name],
+                    )
+                ]),
             )
         elif turn.mode == AgentMode.VERIFY:
             # 只回放模型对宿主真实结果的引用。测试不得代填退出码或再次运行 pytest。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import deque
 from pathlib import Path
 
@@ -31,12 +32,15 @@ from autocoding_agent.core.models import (
     ChangeProposal,
     ChatMessage,
     EventType,
+    ImplementationReview,
     MessageAttachment,
     ProposedChange,
+    RequirementReview,
     RuntimeResult,
     RuntimeTurn,
 )
 from autocoding_agent.core.progress import ProgressPhase
+from autocoding_agent.core.runtime.models import RuntimeActivity, RuntimeEventKind
 from autocoding_agent.core.state_machine.models import TaskState
 from autocoding_agent.core.workflow import ResultKind
 from autocoding_agent.database_models import DataQuery, QueryResult
@@ -73,6 +77,71 @@ class ScriptedRuntime:
             decision=self._decisions.popleft(),
             runtime_session_id=self.runtime_session_id,
         )
+
+
+class EditingScriptedRuntime(ScriptedRuntime):
+    """模拟实施轮真实写入并发出宿主可观测工具事件，避免仅靠自报完成。"""
+
+    def __init__(self, *decisions: AgentDecision, write_paths=(), **kwargs) -> None:
+        super().__init__(*decisions, **kwargs)
+        self.write_paths = tuple(write_paths)
+
+    def run_observed(self, turn: RuntimeTurn, run_id, event_sink) -> RuntimeResult:
+        result = self.run(turn)
+        if turn.mode == AgentMode.IMPLEMENT:
+            paths = list(result.decision.changed_files) or list(self.write_paths)
+            paths = list(dict.fromkeys(paths))
+            for index, path in enumerate(paths):
+                target = Path(turn.workspace) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("updated by scripted runtime\n", encoding="utf-8")
+                for kind in (RuntimeEventKind.TOOL_STARTED, RuntimeEventKind.TOOL_FINISHED):
+                    event_sink(RuntimeActivity(
+                        run_id=run_id, kind=kind, summary="写文件", tool_name="Edit",
+                        tool_use_id=f"edit-{index}", data={"path": path, "is_error": False},
+                    ))
+            requirements = [
+                (change_id, target)
+                for change_id, target in re.findall(
+                    r"^- (R\d+) \[([^\]]+)\]", turn.user_message, flags=re.M,
+                )
+            ]
+            requirement_paths = []
+            for _, target in requirements:
+                raw = target.strip().replace("\\", "/")
+                if ":" in raw and not re.match(r"^[A-Za-z]:/", raw):
+                    raw = raw.partition(":")[2]
+                requirement_paths.append(raw)
+            for index, path in enumerate(dict.fromkeys([*paths, *requirement_paths])):
+                if not (Path(turn.workspace) / path).is_file():
+                    continue
+                for kind in (RuntimeEventKind.TOOL_STARTED, RuntimeEventKind.TOOL_FINISHED):
+                    event_sink(RuntimeActivity(
+                        run_id=run_id, kind=kind, summary="读取核对", tool_name="Read",
+                        tool_use_id=f"read-{index}",
+                        data={"path": path, "is_error": False},
+                    ))
+            if (
+                result.decision.implementation_review is None
+                and result.decision.status in {AgentStatus.COMPLETED, AgentStatus.APPROVAL_REQUIRED}
+                and requirements
+            ):
+                entries = []
+                for change_id, path in zip(
+                    (item[0] for item in requirements), requirement_paths, strict=True,
+                ):
+                    if not (Path(turn.workspace) / path).is_file():
+                        continue
+                    entries.append(RequirementReview(
+                        change_id=change_id,
+                        status="satisfied" if path in paths else "already_satisfied",
+                        evidence_paths=[path],
+                    ))
+                if entries:
+                    result.decision.implementation_review = ImplementationReview(
+                        requirements=entries,
+                    )
+        return result
 
 
 class FakeDatabase:
@@ -650,7 +719,7 @@ def test_approval_resumes_in_exact_authorized_mode(
     workspace = tmp_path / f"repo-{scope.value}"
     workspace.mkdir()
     final_decision = _completed(changed=scope == ApprovalScope.MODIFY)
-    runtime = ScriptedRuntime(_approval(scope), final_decision)
+    runtime = EditingScriptedRuntime(_approval(scope), final_decision)
     app = _app(tmp_path / f"state-{scope.value}", runtime)
 
     pending = app.start(workspace, "Fix the upload consistency bug.")
@@ -730,7 +799,7 @@ def test_modify_proposal_is_shown_before_implementation_and_survives_approval(
     workspace = tmp_path / "repo"
     workspace.mkdir()
     pending_decision = _approval(ApprovalScope.MODIFY)
-    runtime = ScriptedRuntime(pending_decision, _completed(changed=True))
+    runtime = EditingScriptedRuntime(pending_decision, _completed(changed=True))
     app = _app(tmp_path / "state", runtime)
 
     pending = app.start(workspace, "Fix the upload consistency bug.")
@@ -760,7 +829,9 @@ def test_approval_reuses_inspect_session_and_keeps_image_paths_for_implement(
         path=str(image), name=image.name, media_type="image/png",
         size_bytes=image.stat().st_size,
     )
-    runtime = ScriptedRuntime(_approval(ApprovalScope.MODIFY), _completed(changed=True))
+    runtime = EditingScriptedRuntime(
+        _approval(ApprovalScope.MODIFY), _completed(changed=True),
+    )
     app = _app(tmp_path / "state", runtime)
 
     pending = app.start(
@@ -954,7 +1025,9 @@ def test_completed_development_session_appends_to_one_capability_document(
 def test_duplicate_approval_command_id_does_not_repeat_runtime(tmp_path: Path) -> None:
     workspace = tmp_path / "repo-idempotent"
     workspace.mkdir()
-    runtime = ScriptedRuntime(_approval(ApprovalScope.MODIFY), _completed(changed=True))
+    runtime = EditingScriptedRuntime(
+        _approval(ApprovalScope.MODIFY), _completed(changed=True),
+    )
     app = _app(tmp_path / "state-idempotent", runtime)
     pending = app.start(workspace, "Fix the upload consistency bug.")
 
@@ -1358,9 +1431,10 @@ def _diagnosed_incident(workspace: Path) -> IncidentSession:
 def test_incident_handoff_is_read_only_until_reviewed_and_survives_restart(tmp_path: Path):
     workspace = tmp_path / "repo"
     workspace.mkdir()
-    runtime = ScriptedRuntime(
+    runtime = EditingScriptedRuntime(
         _approval(ApprovalScope.MODIFY), _approval(ApprovalScope.VERIFY), _completed(),
         _approval(ApprovalScope.MODIFY),
+        write_paths=["src/upload_service.py"],
     )
     state = tmp_path / "state"
     app = _app(state, runtime)

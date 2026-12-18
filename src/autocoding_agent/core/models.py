@@ -7,7 +7,11 @@ from autocoding_agent.model.approval.proposal import (
     ChangeProposal,
     ProposedChange,
 )
-from autocoding_agent.model.approval.snapshot import ApprovalSnapshot, ImplementationReport
+from autocoding_agent.model.approval.snapshot import (
+    ApprovalSnapshot,
+    ImplementationReport,
+    RequirementOutcome,
+)
 from autocoding_agent.model.audit.artifact import ArtifactRecord
 from autocoding_agent.model.audit.decision import DecisionRecord, RiskLevel
 from autocoding_agent.model.common import NonEmptyText, utc_now
@@ -25,6 +29,8 @@ from autocoding_agent.model.development.decision import (
     AgentStatus,
     CapabilityDraft,
     Evidence,
+    ImplementationReview,
+    RequirementReview,
 )
 from autocoding_agent.model.development.outcome import AgentOutcome
 from autocoding_agent.model.development.session import AgentSession

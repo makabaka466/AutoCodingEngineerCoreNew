@@ -142,3 +142,30 @@ def test_non_bash_tools_are_ignored() -> None:
     guard = BashCommandGuard(["Bash(git log:*)"])
 
     assert guard.inspect("Read", {"command": "anything"}) is None
+
+
+def test_git_output_options_and_outside_paths_are_blocked(tmp_path) -> None:
+    inside = tmp_path / "repo"
+    inside.mkdir()
+    (inside / "service.py").write_text("x\n", encoding="utf-8")
+    guard = BashCommandGuard(
+        ["Bash(git diff:*)", "Bash(git log:*)", "Bash(git status:*)"],
+        workspace_roots=[str(inside)],
+    )
+
+    assert guard.inspect("Bash", {"command": "git diff -- service.py"}) is None
+    assert guard.inspect("Bash", {"command": "git diff --stat"}) is None
+    for command in (
+        "git diff --output=out.patch service.py",
+        "git diff --output out.patch service.py",
+        "git diff --ext-diff",
+        "git diff --no-index a.py b.py",
+        "git log --output=log.txt",
+        "git diff -- ../outside.py",
+        "git diff C:/Windows/win.ini",
+        "git diff --unknown-option",
+        "git log --exec=rm",
+        "git status --output=x",
+    ):
+        violation = guard.inspect("Bash", {"command": command})
+        assert violation is not None, command

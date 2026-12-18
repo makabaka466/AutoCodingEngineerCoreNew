@@ -25,6 +25,10 @@ class ApprovedChange(BaseModel):
 
     project_id: str | None = None
     path: str = Field(description="项目内规范化的相对文件路径。")
+    change_id: str = Field(default="", description="审批项内的稳定需求编号，如 R1。")
+    area: str = Field(default="", description="改动所属功能或页面的简短标题。")
+    current: str = Field(default="", description="修改前行为摘要。")
+    proposed: str = Field(default="", description="修改后行为摘要。")
 
 
 class ApprovalSnapshot(BaseModel):
@@ -48,6 +52,42 @@ class ApprovalSnapshot(BaseModel):
     issues: tuple[str, ...] = Field(default=(), description="需重新分析后才能批准的问题。")
 
 
+class FileVerification(BaseModel):
+    """单个计划文件在执行或只读恢复中的可核对状态及证据。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    project_id: str | None = None
+    path: str
+    status: Literal[
+        "unchanged", "written", "unknown", "external_change", "out_of_scope",
+    ] = "unknown"
+    observed_sha256: str | None = None
+    write_sha256: str | None = None
+    evidence_event_ids: tuple[str, ...] = ()
+    reason: str = ""
+
+
+RequirementStatus = Literal[
+    "pending", "partial", "satisfied", "already_satisfied", "uncertain",
+]
+
+
+class RequirementOutcome(BaseModel):
+    """审批项的需求落实状态；由模型声明，宿主核对读取证据和文件状态后确认。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    change_id: str
+    project_id: str | None = None
+    path: str
+    status: RequirementStatus = "uncertain"
+    evidence_paths: tuple[str, ...] = ()
+    evidence_event_ids: tuple[str, ...] = ()
+    remaining: str = ""
+    reason: str = ""
+
+
 class ImplementationReport(BaseModel):
     """文件级核对结果，不将模型自报改动当作完成或功能正确的证据。"""
 
@@ -62,9 +102,25 @@ class ImplementationReport(BaseModel):
         default=(), description="范围外写尝试或依据文件变化。")
     unverified_paths: tuple[str, ...] = Field(
         default=(), description="无法核对或写结果不确定的文件。")
+    unattributed_paths: tuple[str, ...] = Field(
+        default=(), description="计划文件发生变化但没有可归属的宿主写入证据。",
+    )
+    blocked_write_paths: tuple[str, ...] = Field(
+        default=(), description="本轮尝试写入但被可写范围拒绝、内容未发生变化的文件。",
+    )
     reported_only_paths: tuple[str, ...] = Field(
         default=(), description="仅模型报告改动但未获宿主证明的文件。")
     interrupted: bool = Field(default=False, description="实施是否被中断，不能视为整体成功。")
+    write_fingerprints: dict[str, str] = Field(
+        default_factory=dict,
+        description="计划内已完成写入且当前内容仍匹配的写后指纹，键为项目标签路径。",
+    )
+    verification: tuple[FileVerification, ...] = Field(
+        default=(), description="逐计划文件的核对状态与证据摘要。",
+    )
+    requirements: tuple[RequirementOutcome, ...] = Field(
+        default=(), description="逐审批需求项的落实状态与核对证据。",
+    )
     project_changed_paths: dict[str, tuple[str, ...]] = Field(
         default_factory=dict, description="按项目汇总的已观察变化；用于多项目部分完成。",
     )

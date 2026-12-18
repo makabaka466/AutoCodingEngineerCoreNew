@@ -146,6 +146,7 @@ class RuntimeLifecycle:
         mode: str,
         progress_sink: ProgressSink | None,
         attachment_paths: Collection[str] = (),
+        writable_paths: Collection[tuple[str | None, str]] | None = None,
     ) -> None:
         """持久化一条已脱敏的 Runtime 活动，并按需发布 UI 进度。"""
 
@@ -191,10 +192,6 @@ class RuntimeLifecycle:
             fingerprint = read_fingerprint(scope.roots, reference)
             if fingerprint:
                 event.data["content_sha256"] = fingerprint
-        if self.record_test_commands:
-            self._record_completed_test(session, run, activity, command_id, event.id)
-        self.save(session)
-
         approval = getattr(session, "approved_execution", None)
         if (mode == "implement" and approval is not None
                 and activity.kind == RuntimeEventKind.TOOL_STARTED
@@ -211,20 +208,40 @@ class RuntimeLifecycle:
                 if entry is not None:
                     project_id, root = entry.project_id, entry.root
             path = normalized_path(root, raw)
-            allowed = {
-                (item.project_id, item.path) for item in approval.planned_changes
-            }
-            permitted = (
-                (project_id, path) in allowed
-                if allowed else path in approval.planned_paths
-            )
+            if writable_paths is None:
+                allowed = {
+                    (item.project_id, item.path) for item in approval.planned_changes
+                }
+                permitted = (
+                    (project_id, path) in allowed
+                    if allowed else path in approval.planned_paths
+                )
+            else:
+                allowed_pairs = {
+                    (item_project, item_path)
+                    for item_project, item_path in writable_paths
+                }
+                legacy_paths = {
+                    item_path for item_project, item_path in allowed_pairs
+                    if item_project is None
+                }
+                permitted = bool(path) and (
+                    (project_id, path) in allowed_pairs
+                    or path in legacy_paths
+                )
             if not path or not permitted:
                 # stdout事件并非同步许可握手：可能已写入，先保留事件再停止后续执行并核对。
+                event.data["scope_violation"] = True
+                self.save(session)
                 raise RuntimePolicyBlockedError(
-                    "发现审批范围外的写操作，已请求停止后续执行，需核对文件实际状态。",
+                    "发现审批范围外或已完成的写操作，已请求停止后续执行，需核对文件实际状态。",
                     policy="approved_file_scope", operation=activity.tool_name or "write",
-                    reason="写入路径不属于用户审阅的方案。",
+                    reason="写入路径不属于本轮可写范围（已完成、只读核对或未批准）。",
                 )
+
+        if self.record_test_commands:
+            self._record_completed_test(session, run, activity, command_id, event.id)
+        self.save(session)
 
         # 只读运行可取消；写入/验证运行等待调用结束，避免在副作用中途强杀。
         if mode in {"inspect", "vision"} and self.stop_requested(session.id):

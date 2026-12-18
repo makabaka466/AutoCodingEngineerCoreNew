@@ -58,6 +58,7 @@ def _has_writes(report: ImplementationReport | None) -> bool:
         and (
             report.changed_paths
             or report.out_of_scope_paths
+            or report.unattributed_paths
             or report.reported_only_paths
             or report.unverified_paths
         )
@@ -70,6 +71,7 @@ def _is_complete(report: ImplementationReport | None) -> bool:
         and report.changed_paths
         and not report.unchanged_paths
         and not report.out_of_scope_paths
+        and not report.unattributed_paths
         and not report.unverified_paths
         and not report.reported_only_paths
     )
@@ -84,6 +86,12 @@ def _implementation_state(report: ImplementationReport | None) -> RecoveryDecisi
             RecoveryDecisionAction.PAUSE,
             "检测到审批范围外的写操作或文件变化，需先人工核对。",
         )
+    if report and report.unattributed_paths:
+        return RecoveryDecision(
+            FailureKind.SCOPE_CHANGE,
+            RecoveryDecisionAction.PAUSE,
+            "计划内文件发生无法归属的外部变化，需先人工核对。",
+        )
     if report and report.unverified_paths:
         return RecoveryDecision(
             FailureKind.APPROVED_IMPLEMENTATION_INTERRUPTED,
@@ -91,17 +99,33 @@ def _implementation_state(report: ImplementationReport | None) -> RecoveryDecisi
             "写入结果尚未确认，先只读核对文件与执行记录。",
             read_only=True,
         )
-    if report and report.changed_paths and report.unchanged_paths:
-        return RecoveryDecision(
-            FailureKind.APPROVED_IMPLEMENTATION_INTERRUPTED,
-            RecoveryDecisionAction.CONTINUE_APPROVED,
-            "审批范围内仍有未完成文件，在原授权内继续剩余修改。",
-        )
-    if _is_complete(report):
+    if report and report.requirements:
+        statuses = [item.status for item in report.requirements]
+        if any(status == "uncertain" for status in statuses):
+            return RecoveryDecision(
+                FailureKind.APPROVED_IMPLEMENTATION_INTERRUPTED,
+                RecoveryDecisionAction.RECONCILE,
+                "部分需求落实状态无法确认，先只读核对证据。",
+                read_only=True,
+            )
+        if any(status in {"pending", "partial"} for status in statuses):
+            return RecoveryDecision(
+                FailureKind.APPROVED_IMPLEMENTATION_INTERRUPTED,
+                RecoveryDecisionAction.CONTINUE_APPROVED,
+                "仍有未落实的审批需求，在原授权内继续剩余修改。",
+            )
+        if statuses and all(status in {"satisfied", "already_satisfied"} for status in statuses):
+            return RecoveryDecision(
+                FailureKind.APPROVED_IMPLEMENTATION_INTERRUPTED,
+                RecoveryDecisionAction.RECONCILE,
+                "需求已声明落实，先核对证据后再确认完成。",
+                read_only=True,
+            )
+    if report and report.changed_paths:
         return RecoveryDecision(
             FailureKind.APPROVED_IMPLEMENTATION_INTERRUPTED,
             RecoveryDecisionAction.RECONCILE,
-            "已观察到审批范围内的全部文件变化，先只读核对需求是否落实。",
+            "文件已发生变化，先只读核对逐项需求落实情况；文件变化不等于需求完成。",
             read_only=True,
         )
     return RecoveryDecision(
@@ -134,6 +158,26 @@ def evaluate(
 
     if mode == AgentMode.IMPLEMENT:
         if isinstance(exception, RuntimePolicyBlockedError):
+            if exception.policy == "approved_file_scope":
+                report = execution_report
+                if report and (
+                    report.out_of_scope_paths
+                    or report.unattributed_paths
+                    or report.unverified_paths
+                ):
+                    return _implementation_state(report)
+                if rounds < max_rounds:
+                    return RecoveryDecision(
+                        FailureKind.SCOPE_CHANGE,
+                        RecoveryDecisionAction.AUTO_CORRECT,
+                        "尝试写入已完成、锁定或只读范围的文件已被阻止；继续剩余可写文件。",
+                        retryable=True,
+                    )
+                return RecoveryDecision(
+                    FailureKind.SCOPE_CHANGE,
+                    RecoveryDecisionAction.PAUSE,
+                    "写入范围纠正次数已达上限，保留现有修改等待继续。",
+                )
             if exception.policy in {"bounded_command", "bounded_source_search"}:
                 if _has_writes(execution_report):
                     decision = _implementation_state(execution_report)

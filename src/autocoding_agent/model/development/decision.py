@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -24,6 +25,28 @@ class AgentStatus(StrEnum):
     APPROVAL_REQUIRED = "approval_required"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+class RequirementReview(BaseModel):
+    """模型对单个审批需求项的落实结论及本轮读取证据。"""
+
+    change_id: str = Field(min_length=1, description="审批方案中的稳定需求编号，如 R1。")
+    status: Literal[
+        "pending", "partial", "satisfied", "already_satisfied", "uncertain",
+    ] = Field(description="该需求项当前落实状态；文件变化不等于需求已落实。")
+    evidence_paths: list[NonEmptyText] = Field(
+        default_factory=list, max_length=5,
+        description="本轮实际 Read 过、用于支持该结论的文件相对路径；空列表不能声称已落实。",
+    )
+    remaining: NonEmptyText | None = Field(
+        default=None, description="partial/uncertain 时尚未完成的具体内容。",
+    )
+
+
+class ImplementationReview(BaseModel):
+    """实施或只读核对后逐需求项返回的落实状态清单。"""
+
+    requirements: list[RequirementReview] = Field(default_factory=list, max_length=30)
 
 
 class Evidence(BaseModel):
@@ -83,6 +106,10 @@ class AgentDecision(BaseModel):
     next_actions: list[str] = Field(default_factory=list)
     approval: ApprovalRequest | None = None
     changed_files: list[str] = Field(default_factory=list)
+    implementation_review: ImplementationReview | None = Field(
+        default=None,
+        description="实施/核对后每个审批需求的落实状态和读取证据；完成前必须逐项说明。",
+    )
     test_summary: str | None = None
     capability: CapabilityDraft | None = None
     queries: list[DataQuery] = Field(default_factory=list, max_length=5)

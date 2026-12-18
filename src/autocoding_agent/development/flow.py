@@ -110,6 +110,7 @@ from autocoding_agent.services.development.decisions import (
 from autocoding_agent.services.development.execution_recovery import (
     continuation_instruction,
     reconciliation_instruction,
+    writable_changes,
 )
 from autocoding_agent.services.development.implementation_audit import ImplementationAudit
 from autocoding_agent.services.development.progress import evidence_progress
@@ -118,6 +119,10 @@ from autocoding_agent.services.development.prompting import (
     clarification_reply,
 )
 from autocoding_agent.services.development.queries import DevelopmentQueries
+from autocoding_agent.services.development.requirement_review import (
+    evaluate_requirement_review,
+    requirement_context,
+)
 from autocoding_agent.services.investigation.assessment import (
     assessment_progress_text,
     requirement_confirmation_needed,
@@ -612,6 +617,8 @@ class AgentEngine:
                 "remains unverified.\n" if multi_project else ""
             )
             + approval.model_dump_json(exclude_none=True)
+            + "\n\n"
+            + requirement_context(session.approved_execution)
             + image_note
         )
         return self._run_command(session, message, mode, command, progress_sink)
@@ -670,6 +677,21 @@ class AgentEngine:
         ))
         self.sessions.save(session)
         return False
+
+    def _activity_sink(self, session, run, command_id, mode, image_paths,
+                       progress_sink, writable_paths):
+        def sink(activity):
+            self.runtime_lifecycle.record_activity(
+                session,
+                run,
+                activity,
+                command_id=command_id,
+                mode=mode.value,
+                attachment_paths=image_paths,
+                progress_sink=progress_sink,
+                writable_paths=writable_paths,
+            )
+        return sink
 
     def _emit_auto_recovery(
         self,
@@ -1182,6 +1204,26 @@ class AgentEngine:
                             "Use only read-only tools and report accurately whether each "
                             "approved requirement is satisfied.\n"
                         )
+                    writable_turn_changes = None
+                    writable_turn_paths = None
+                    if mode == AgentMode.IMPLEMENT and session.approved_execution is not None:
+                        if read_only_recovery:
+                            writable_turn_changes = ()
+                        else:
+                            scoped_report = (
+                                session.implementation_report
+                                if session.implementation_report is not None
+                                and session.implementation_report.snapshot_id
+                                == session.approved_execution.id
+                                else None
+                            )
+                            writable_turn_changes = writable_changes(
+                                session.approved_execution, scoped_report,
+                            )
+                        writable_turn_paths = tuple(
+                            (item.project_id, item.path)
+                            for item in writable_turn_changes
+                        )
                     handler_result = handler.execute(
                         HandlerContext(
                             session_id=session.id,
@@ -1189,6 +1231,7 @@ class AgentEngine:
                             model_call_offset=vision.calls,
                             cost_offset_usd=vision.cost,
                             approved_execution=session.approved_execution,
+                            writable_changes=writable_turn_changes,
                             runtime_session_id=existing_runtime_session_id,
                             workspace=session.workspace,
                             user_message=pending_message,
@@ -1205,16 +1248,9 @@ class AgentEngine:
                             project_roots=dict(session.project_roots),
                             new_session_id=new_session_id,
                             run_id=run.id,
-                            runtime_event_sink=lambda activity, active_run=run: (
-                                self.runtime_lifecycle.record_activity(
-                                    session,
-                                    active_run,
-                                    activity,
-                                    command_id=command.id,
-                                    mode=mode.value,
-                                    attachment_paths=image_paths,
-                                    progress_sink=progress_sink,
-                                )
+                            runtime_event_sink=self._activity_sink(
+                                session, run, command.id, mode, image_paths,
+                                progress_sink, writable_turn_paths,
                             ),
                             environment=toolkit.environment if toolkit is not None else {},
                             extra_allowed_tools=extra_tools,
@@ -1441,7 +1477,18 @@ class AgentEngine:
                         pause = search_policy_pause_message(exc.operation, exc.reason)
                     return self._pause_at_boundary(session, command, message=pause)
                 if mode == AgentMode.IMPLEMENT:
-                    implementation_audit.record_check(session, command.id, interrupted=True)
+                    previous_requirements = (
+                        session.implementation_report.requirements
+                        if session.implementation_report is not None
+                        and session.approved_execution is not None
+                        and session.implementation_report.snapshot_id
+                        == session.approved_execution.id
+                        else ()
+                    )
+                    implementation_audit.record_check(
+                        session, command.id, interrupted=True,
+                        requirement_outcomes=previous_requirements,
+                    )
                     implementation_audit.capture_after_failure(session, command.id)
                     report = session.implementation_report
                     if isinstance(exc, RuntimeInterruptedError):
@@ -1469,8 +1516,27 @@ class AgentEngine:
                     if (recovery.action == RecoveryDecisionAction.AUTO_CORRECT
                             and recovery_rounds < max_implement_recovery_rounds):
                         recovery_rounds += 1
-                        read_only_recovery = False
+                        # 只读核对轮的格式纠正继承只读限制，不重新授予写权限。
                         if (isinstance(exc, RuntimePolicyBlockedError)
+                                and exc.policy == "approved_file_scope"):
+                            blocked = report.blocked_write_paths if report else ()
+                            remaining = (
+                                writable_changes(session.approved_execution, report)
+                                if session.approved_execution is not None else ()
+                            )
+                            remaining_labels = [
+                                f"{item.project_id}:{item.path}" if item.project_id
+                                else item.path
+                                for item in remaining
+                            ]
+                            pending_message = (
+                                "ACE 阻止了本轮对已完成、锁定或只读范围文件的写入："
+                                + ("、".join(blocked) if blocked else "不可写目标")
+                                + "。请只继续以下仍可写的文件："
+                                + ("、".join(remaining_labels) if remaining_labels else "（无）")
+                                + "。不得重复修改已完成文件或扩大到审批范围外。"
+                            )
+                        elif (isinstance(exc, RuntimePolicyBlockedError)
                                 and exc.policy == "bounded_command"):
                             if (not bash_disabled and exc.retryable
                                     and command_repair_rounds < MAX_COMMAND_REPAIR_ROUNDS):
@@ -1538,7 +1604,7 @@ class AgentEngine:
                         continue
                     if recovery.action == RecoveryDecisionAction.STOP:
                         return self._pause_at_boundary(session, command)
-                    if report and report.out_of_scope_paths:
+                    if report and (report.out_of_scope_paths or report.unattributed_paths):
                         return self._require_recovery(session, str(exc), run, command.id)
                     if recovery.action == RecoveryDecisionAction.PAUSE:
                         return self._pause_at_boundary(
@@ -1580,18 +1646,20 @@ class AgentEngine:
             read_only_recovery = False
 
             if mode == AgentMode.IMPLEMENT:
-                reconciled = (
-                    session.implementation_report.unverified_paths
-                    if was_read_only_recovery
-                    and result.decision.status in {
-                        AgentStatus.COMPLETED, AgentStatus.APPROVAL_REQUIRED,
-                    }
-                    and session.implementation_report is not None
-                    else ()
-                )
+                reconciled: tuple[str, ...] = ()
+                requirement_outcomes = ()
+                if session.approved_execution is not None:
+                    requirement_eval = evaluate_requirement_review(
+                        session, session.approved_execution, command.id, run.id,
+                        result.decision,
+                        strict_missing=True,
+                    )
+                    reconciled = requirement_eval.confirmed_paths
+                    requirement_outcomes = requirement_eval.outcomes
                 implementation_audit.record_check(
                     session, command.id, reported_paths=result.decision.changed_files,
                     confirmed_paths=reconciled,
+                    requirement_outcomes=requirement_outcomes,
                 )
                 report = session.implementation_report
                 if report and report.out_of_scope_paths:
@@ -1600,6 +1668,12 @@ class AgentEngine:
                     # 指纹 checkout 恢复被改文件，确保被拒绝文件的字节保持原值。
                     return self._require_recovery(
                         session, "实施结果包含范围外操作或尚未核实的文件。", run, command.id,
+                    )
+                if report and report.unattributed_paths:
+                    implementation_audit.capture_after_failure(session, command.id)
+                    return self._require_recovery(
+                        session, "实施范围出现无法归属的外部文件变化，需先核对。",
+                        run, command.id,
                     )
                 if report and report.unverified_paths:
                     if (not was_read_only_recovery
@@ -1658,37 +1732,102 @@ class AgentEngine:
                 mode == AgentMode.IMPLEMENT
                 and session.approved_execution is not None
                 and session.implementation_report is not None
-                and session.implementation_report.changed_paths
-                and session.implementation_report.unchanged_paths
+                and session.implementation_report.snapshot_id == session.approved_execution.id
                 and decision.status in {AgentStatus.COMPLETED, AgentStatus.APPROVAL_REQUIRED}
+                and not self._stop_requested(session.id)
                 and not (
                     decision.approval is not None
                     and decision.approval.scope == ApprovalScope.MODIFY
                 )
             ):
-                # 情况 C：仍有批准文件未完成，不把“部分完成”交给用户点击继续。
-                if recovery_rounds < max_implement_recovery_rounds:
-                    recovery_rounds += 1
-                    session.runtime_session_id = result.runtime_session_id
-                    session.last_usage = merge_usage(session.last_usage, result.usage)
-                    pending_message = continuation_instruction(
-                        session.approved_execution, session.implementation_report,
+                report = session.implementation_report
+                requirements = report.requirements
+                if requirements:
+                    uncertain = [
+                        item for item in requirements if item.status == "uncertain"
+                    ]
+                    unfinished = [
+                        item for item in requirements
+                        if item.status in {"pending", "partial"}
+                    ]
+                    if uncertain:
+                        reasons = "；".join(
+                            f"{item.change_id}:{item.reason or item.remaining or '无法确认'}"
+                            for item in uncertain[:3]
+                        )
+                        if (
+                            not was_read_only_recovery
+                            and recovery_rounds < max_implement_recovery_rounds
+                        ):
+                            recovery_rounds += 1
+                            session.runtime_session_id = result.runtime_session_id
+                            session.last_usage = merge_usage(session.last_usage, result.usage)
+                            read_only_recovery = True
+                            pending_message = reconciliation_instruction(
+                                session.approved_execution, report,
+                            )
+                            self._emit_auto_recovery(
+                                session, command.id, run.id, action="reconcile",
+                                kind="requirement_uncertain",
+                                reason="需求落实状态需要读取证据确认，先只读核对。",
+                                extra={"recovery_round": recovery_rounds, "read_only": True},
+                                progress_sink=progress_sink,
+                            )
+                            continue
+                        return self._require_recovery(
+                            session, "需求落实状态无法确认：" + reasons, run, command.id,
+                        )
+                    if unfinished:
+                        if (
+                            recovery_rounds < max_implement_recovery_rounds
+                            and writable_changes(session.approved_execution, report)
+                        ):
+                            recovery_rounds += 1
+                            session.runtime_session_id = result.runtime_session_id
+                            session.last_usage = merge_usage(session.last_usage, result.usage)
+                            read_only_recovery = False
+                            pending_message = continuation_instruction(
+                                session.approved_execution, report,
+                            )
+                            self._emit_auto_recovery(
+                                session, command.id, run.id, action="continue_approved",
+                                kind="implementation_remaining_requirements",
+                                reason="仍有未落实的审批需求，继续原授权范围内的可写文件。",
+                                extra={"recovery_round": recovery_rounds},
+                                progress_sink=progress_sink,
+                            )
+                            continue
+                        return self._pause_at_boundary(
+                            session, command,
+                            message=(
+                                "仍有未落实的审批需求，已保存当前修改。\n\n"
+                                + report_text(report)
+                            ),
+                        )
+                elif report.unchanged_paths:
+                    # 兼容没有逐需求清单的历史快照报告。
+                    if recovery_rounds < max_implement_recovery_rounds:
+                        recovery_rounds += 1
+                        session.runtime_session_id = result.runtime_session_id
+                        session.last_usage = merge_usage(session.last_usage, result.usage)
+                        pending_message = continuation_instruction(
+                            session.approved_execution, report,
+                        )
+                        self._emit_auto_recovery(
+                            session, command.id, run.id, action="continue_approved",
+                            kind="approved_implementation_interrupted",
+                            reason="仍有批准文件尚未完成，继续原授权范围内的剩余修改。",
+                            extra={"recovery_round": recovery_rounds},
+                            progress_sink=progress_sink,
+                        )
+                        continue
+                    return self._pause_at_boundary(
+                        session, command,
+                        message=(
+                            "仍有批准文件尚未完成，已保存当前修改。\n\n"
+                            + report_text(report)
+                        ),
                     )
-                    self._emit_auto_recovery(
-                        session, command.id, run.id, action="continue_approved",
-                        kind="approved_implementation_interrupted",
-                        reason="仍有批准文件尚未完成，继续原授权范围内的剩余修改。",
-                        extra={"recovery_round": recovery_rounds},
-                        progress_sink=progress_sink,
-                    )
-                    continue
-                return self._pause_at_boundary(
-                    session, command,
-                    message=(
-                        "仍有批准文件尚未完成，已保存当前修改。\n\n"
-                        + report_text(session.implementation_report)
-                    ),
-                )
             if (
                 mode == AgentMode.IMPLEMENT
                 and session.approved_execution is not None

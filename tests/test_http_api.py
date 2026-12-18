@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from test_agent_flows import ScriptedRuntime
+from test_agent_flows import EditingScriptedRuntime, ScriptedRuntime
 from test_git_version import git
 from test_incident_flow import ScriptedStructuredRuntime
 
@@ -73,7 +73,9 @@ def create(client, *, workflow="development", key="request-1", project="demo"):
 
 def applications(config, *decisions, incident_decisions=()):
     settings = Settings(data_dir=config.data_dir, hermes_skills_enabled=False)
-    runtime = ScriptedRuntime(*decisions)
+    runtime = EditingScriptedRuntime(
+        *decisions, write_paths=["src/upload_service.py"],
+    )
     incident_runtime = ScriptedStructuredRuntime(incident_decisions)
     return {"development": build_application(settings, runtime=runtime),
             "incident": build_incident_application(settings, runtime=incident_runtime)}, runtime

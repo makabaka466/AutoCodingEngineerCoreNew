@@ -16,7 +16,9 @@ from autocoding_agent.core.models import (
     ApprovalScope,
     ChangeProposal,
     EventType,
+    ImplementationReview,
     ProposedChange,
+    RequirementReview,
     RuntimeResult,
 )
 from autocoding_agent.core.runtime.models import RuntimeActivity, RuntimeEventKind, RuntimeRunRecord
@@ -64,9 +66,19 @@ class EditingRuntime:
                 run_id=run_id, kind=RuntimeEventKind.TOOL_FINISHED, summary="已返回",
                 tool_name="Edit", tool_use_id="write-1", data={"path": path, "is_error": False},
             ))
+            for kind in (RuntimeEventKind.TOOL_STARTED, RuntimeEventKind.TOOL_FINISHED):
+                event_sink(RuntimeActivity(
+                    run_id=run_id, kind=kind, summary="读取核对", tool_name="Read",
+                    tool_use_id="read-1", data={"path": path, "is_error": False},
+                ))
+            review = ImplementationReview(requirements=[
+                RequirementReview(
+                    change_id="R1", status="satisfied", evidence_paths=[path],
+                )
+            ])
             decision = AgentDecision(
                 status=AgentStatus.COMPLETED, message="修改完成，功能待验证。",
-                changed_files=[path],
+                changed_files=[path], implementation_review=review,
             )
             if self.verify:
                 decision = AgentDecision(
@@ -74,7 +86,7 @@ class EditingRuntime:
                     approval=ApprovalRequest(
                         scope=ApprovalScope.VERIFY, reason="运行现有测试。",
                         proposed_actions=["pytest tests/test_service.py"],
-                    ), changed_files=[path],
+                    ), changed_files=[path], implementation_review=review,
                 )
         return RuntimeResult(decision=decision, runtime_session_id="stage8-runtime")
 

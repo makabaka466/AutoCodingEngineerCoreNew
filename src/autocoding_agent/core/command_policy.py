@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,18 +112,18 @@ def _split_args(command: str) -> list[str]:
     return args
 
 
-def _git_read_only_target(command: str) -> tuple[str | None, str | None]:
-    """跳过 git 全局选项，返回 (子命令, -C 目录)；无子命令时返回 None。"""
+def _git_parts(command: str) -> tuple[str | None, str | None, list[str]]:
+    """跳过 git 全局选项，返回 (子命令, -C 目录, 子命令参数)。"""
 
     args = _split_args(command)
     if not args or args[0] != "git":
-        return None, None
+        return None, None, []
     index, chdir = 1, None
     while index < len(args):
         token = args[index]
         if token == "-C":
             if index + 1 >= len(args):
-                return None, None
+                return None, None, []
             chdir = args[index + 1]
             index += 2
             continue
@@ -132,8 +133,99 @@ def _git_read_only_target(command: str) -> tuple[str | None, str | None]:
         if token.startswith("-"):
             index += 1
             continue
-        return token, chdir
-    return None, None
+        return token, chdir, args[index + 1:]
+    return None, None, []
+
+
+def _git_read_only_target(command: str) -> tuple[str | None, str | None]:
+    """跳过 git 全局选项，返回 (子命令, -C 目录)；无子命令时返回 None。"""
+
+    subcommand, chdir, _ = _git_parts(command)
+    return subcommand, chdir
+
+
+# git 子命令中会写出文件或执行外部程序的选项；只读调查一律拒绝。
+_GIT_FORBIDDEN_OPTIONS = {
+    "-o", "--output", "--ext-diff", "--textconv", "--no-index",
+}
+# 每个只读子命令显式允许的选项；未列出的选项默认拒绝。
+_GIT_OPTION_ALLOWLIST: dict[str, frozenset[str]] = {
+    "status": frozenset({
+        "--short", "-s", "--branch", "-b", "--porcelain", "--long", "--ignored",
+        "--untracked-files", "--show-stash", "--ahead-behind", "--no-ahead-behind",
+        "--renames", "--no-renames", "--column", "--no-column", "-z", "--verbose", "-v",
+    }),
+    "diff": frozenset({
+        "--stat", "--numstat", "--shortstat", "--summary", "--name-only",
+        "--name-status", "--cached", "--staged", "--color", "--no-color",
+        "--no-ext-diff", "--no-textconv", "--patch", "-p", "--no-patch", "-s",
+        "--unified", "-U", "--stat-width", "--stat-name-width", "--stat-graph-width",
+        "--stat-count", "--compact-summary", "--ignore-space-change", "-b",
+        "--ignore-all-space", "-w", "--ignore-blank-lines", "--ignore-cr-at-eol",
+        "--ignore-space-at-eol", "--diff-filter", "--find-renames", "-M",
+        "--find-copies", "-C", "--no-renames", "--full-index", "--binary", "--text",
+        "-a", "--relative", "--no-relative", "--raw", "--patch-with-raw",
+        "--submodule", "--abbrev", "--check", "--quiet", "-q", "--exit-code",
+        "--word-diff", "--color-words", "--line-prefix", "--src-prefix",
+        "--dst-prefix", "--no-prefix", "--ws-error-highlight", "-R",
+    }),
+    "log": frozenset({
+        "--oneline", "-n", "--max-count", "--skip", "--stat", "--numstat",
+        "--shortstat", "--summary", "--name-only", "--name-status", "--patch", "-p",
+        "--no-patch", "-s", "--graph", "--decorate", "--no-decorate",
+        "--abbrev-commit", "--no-abbrev-commit", "--abbrev", "--date", "--format",
+        "--pretty", "--grep", "--regexp-ignore-case", "-i", "--author",
+        "--committer", "--since", "--after", "--until", "--before", "--merges",
+        "--no-merges", "--first-parent", "--reverse", "--all", "--branches",
+        "--tags", "--remotes", "--follow", "--find-renames", "-M", "--find-copies",
+        "-C", "--full-history", "--simplify-merges", "--left-right", "--cherry-pick",
+        "--ancestry-path", "--boundary", "--no-notes", "--notes", "--show-signature",
+        "--color", "--no-color", "--no-pager", "--unified", "-U", "--stat-width",
+        "--stat-name-width", "--stat-graph-width", "--ignore-space-change", "-b",
+        "--ignore-all-space", "-w", "--word-diff", "--color-words", "--encoding",
+    }),
+    "show": frozenset({
+        "--stat", "--numstat", "--shortstat", "--summary", "--name-only",
+        "--name-status", "--patch", "-p", "--no-patch", "-s", "--format", "--pretty",
+        "--date", "--abbrev", "--abbrev-commit", "--no-pager", "--color", "--no-color",
+        "--word-diff", "--color-words", "--submodule", "--find-renames", "-M",
+        "--find-copies", "-C", "--full-index", "--binary", "--text", "-a",
+        "--first-parent", "--no-notes", "--notes", "--show-signature", "--unified",
+        "-U", "--stat-width", "--stat-name-width", "--stat-graph-width",
+        "--ignore-space-change", "-b", "--ignore-all-space", "-w", "--diff-filter",
+        "--encoding", "--no-ext-diff", "--no-textconv",
+    }),
+    "blame": frozenset({
+        "-L", "--line-porcelain", "--porcelain", "-n", "-s", "-e", "-w", "-M", "-C",
+        "--date", "--show-name", "--show-number", "--show-email", "--root", "-f",
+        "-b", "-t", "--incremental", "--abbrev", "--color", "--no-color", "--reverse",
+        "--ignore-rev", "--ignore-revs-file",
+    }),
+    "ls-files": frozenset({
+        "--stage", "-s", "--cached", "-c", "--deleted", "-d", "--modified", "-m",
+        "--others", "-o", "--ignored", "-i", "--exclude-standard", "--error-unmatch",
+        "--full-name", "--abbreviate", "-z", "--directory", "--no-empty-directory",
+        "--eol", "--format", "--deduplicate", "-x", "-X", "--exclude",
+    }),
+    "rev-parse": frozenset({
+        "--show-toplevel", "--abbrev-ref", "--short", "--verify", "--quiet", "-q",
+        "--git-dir", "--show-prefix", "--show-cdup", "--is-inside-work-tree",
+        "--is-inside-git-dir", "--is-bare-repository", "--symbolic",
+        "--symbolic-full-name", "--all", "--branches", "--tags", "--remotes",
+        "--revs-only", "--no-revs", "--flags", "--no-flags",
+    }),
+}
+_GIT_VALUE_OPTIONS = {
+    "-n", "--max-count", "--skip", "-S", "-G", "--grep", "--author", "--committer",
+    "--since", "--after", "--until", "--before", "--format", "--pretty",
+    "--date", "--diff-filter", "--unified", "-U", "--stat-width",
+    "--stat-name-width", "--stat-graph-width", "--stat-count", "--encoding",
+    "--abbrev", "--color", "--word-diff-regex", "--inter-hunk-context",
+    "--line-prefix", "--src-prefix", "--dst-prefix", "--submodule",
+    "--find-renames", "-M", "--find-copies", "-C", "-L", "-x", "-X",
+    "--exclude", "--ignore-rev", "--ignore-revs-file", "--ws-error-highlight",
+    "--abbrev-ref",
+}
 
 
 @dataclass(frozen=True)
@@ -179,6 +271,25 @@ def _resolved_root(value: str) -> Path | None:
         return None
 
 
+
+def _git_option_allowed(subcommand: str, token: str) -> bool:
+    if not token.startswith("-") or token == "-":
+        return False
+    allowed = _GIT_OPTION_ALLOWLIST.get(subcommand, frozenset())
+    if token in allowed:
+        return True
+    base = token.split("=", 1)[0]
+    if "=" in token and base in allowed:
+        return True
+    if subcommand in {"log", "show"} and re.fullmatch(r"-\d+", token):
+        return True
+    if len(token) > 2:
+        prefix = token[:2]
+        if prefix in {"-n", "-U", "-M", "-C", "-L"} and prefix in allowed:
+            return True
+    return False
+
+
 def _within_roots(path: str, roots: Sequence[Path]) -> bool:
     if not roots:
         return True
@@ -191,6 +302,19 @@ def _within_roots(path: str, roots: Sequence[Path]) -> bool:
     except (OSError, ValueError):
         return False
     return any(resolved.is_relative_to(root) for root in roots)
+
+
+def _looks_like_path(token: str) -> bool:
+    """git 位置参数通常是引用或路径；只对疑似路径做根目录约束。"""
+
+    if not token:
+        return False
+    return (
+        "/" in token
+        or "\\" in token
+        or token.startswith((".", "~"))
+        or (len(token) >= 2 and token[1] == ":")
+    )
 
 
 class BashCommandGuard:
@@ -251,7 +375,7 @@ class BashCommandGuard:
     def _inspect_git(self, command: str) -> BashPolicyViolation | None:
         """`git -C <dir> status` 这类带全局选项的只读命令也应被接受。"""
 
-        subcommand, chdir = _git_read_only_target(command)
+        subcommand, chdir, rest = _git_parts(command)
         if subcommand is None:
             return BashPolicyViolation(
                 command, "git 命令缺少可识别的只读子命令。",
@@ -263,6 +387,46 @@ class BashCommandGuard:
             )
         if chdir and not _within_roots(chdir, self.roots):
             return BashPolicyViolation(command, "git -C 目录超出当前工作区授权范围。")
+        return self._inspect_git_arguments(command, subcommand, rest)
+
+    def _inspect_git_arguments(
+        self, command: str, subcommand: str, rest: list[str],
+    ) -> BashPolicyViolation | None:
+        """拒绝写文件/外部程序选项，并约束路径参数留在授权工作区内。"""
+
+        index = 0
+        paths_only = False
+        while index < len(rest):
+            token = rest[index]
+            if paths_only or not token.startswith("-") or token == "-":
+                if paths_only or _looks_like_path(token):
+                    if not _within_roots(token, self.roots):
+                        return BashPolicyViolation(
+                            command, "git 命令的路径参数超出当前工作区授权范围。",
+                        )
+                index += 1
+                continue
+            if token == "--":
+                paths_only = True
+                index += 1
+                continue
+            flag = token.split("=", 1)[0]
+            if flag in _GIT_FORBIDDEN_OPTIONS or token.startswith(
+                ("--output=", "--open-files-in-pager"),
+            ):
+                return BashPolicyViolation(
+                    command,
+                    f"git 选项 {flag} 可能写入文件或执行外部程序，只读调查不允许。",
+                )
+            if not _git_option_allowed(subcommand, token):
+                return BashPolicyViolation(
+                    command,
+                    f"git 选项 {flag} 不在只读允许清单内。",
+                )
+            if flag in _GIT_VALUE_OPTIONS and "=" not in token:
+                index += 2
+                continue
+            index += 1
         return None
 
     def inspect(self, tool_name: str, raw_input: object) -> BashPolicyViolation | None:
@@ -294,11 +458,11 @@ class BashCommandGuard:
         name = command.split(maxsplit=1)[0]
         if name in _READ_ONLY_FILE_COMMANDS and name in self.prefixes:
             return self._inspect_read_only_file_command(command, name)
+        if command == "git" or command.startswith("git "):
+            return self._inspect_git(command)
         for prefix in sorted(self.prefixes, key=len, reverse=True):
             if command == prefix or command.startswith(prefix + " "):
                 return None
-        if command == "git" or command.startswith("git "):
-            return self._inspect_git(command)
         return BashPolicyViolation(
             command,
             "该命令不在本轮只读白名单内，请按当前工具清单选择命令。",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 
@@ -12,7 +13,9 @@ from autocoding_agent.model.approval.snapshot import (
     ApprovalSnapshot,
     ApprovedChange,
     FileFingerprint,
+    FileVerification,
     ImplementationReport,
+    RequirementOutcome,
 )
 from autocoding_agent.services.investigation.assessment import (
     cycle_events,
@@ -155,17 +158,26 @@ def _context_sha256(session: AgentSession) -> str:
 def snapshot_approval(session: AgentSession, approval: ApprovalRequest) -> ApprovalSnapshot:
     """在展示待审方案时冻结内容及文件现状；有缺口时保存原因而非默许写入。"""
     planned: dict[tuple[str | None, str], None] = {}
+    requirement_changes: list[ApprovedChange] = []
     issues: list[str] = []
     scope = ProjectScope.from_session(session)
     if approval.scope.value == "modify":
         if approval.proposal is None:
             issues.append("修改方案缺少完整的改动内容，请重新生成方案。")
-        for change in approval.proposal.changes if approval.proposal else ():
+        for index, change in enumerate(approval.proposal.changes if approval.proposal else (), 1):
             owner, path, detail = _change_location(scope, change.path, change.project_id)
             if not path:
                 issues.append(f"改动项「{change.area}」{detail or '无法安全归属。'}")
                 continue
             planned[(owner, path)] = None
+            requirement_changes.append(ApprovedChange(
+                project_id=owner,
+                path=path,
+                change_id=f"R{index}",
+                area=change.area,
+                current=change.current,
+                proposed=change.proposed,
+            ))
         if approval.proposal is not None:
             from autocoding_agent.services.approval.completeness import (
                 proposal_completeness_issues,
@@ -232,9 +244,13 @@ def snapshot_approval(session: AgentSession, approval: ApprovalRequest) -> Appro
         context_sha256=_context_sha256(session),
         cycle_number=session.cycle_number,
         planned_paths=tuple(dict.fromkeys(path for _, path in planned)),
-        planned_changes=tuple(
-            ApprovedChange(project_id=project_id, path=path)
-            for project_id, path in planned
+        planned_changes=(
+            tuple(requirement_changes)
+            if requirement_changes
+            else tuple(
+                ApprovedChange(project_id=project_id, path=path, change_id=f"R{index}")
+                for index, (project_id, path) in enumerate(planned, 1)
+            )
         ),
         planned_projects=tuple(sorted(planned_projects)),
         files=files,
@@ -270,18 +286,38 @@ def continuation_file_changes(
     snapshot: ApprovalSnapshot,
     report: ImplementationReport | None,
 ) -> list[str]:
-    """续执行时只重查尚未完成及只读依据文件；已由本任务修改的计划文件视为预期。"""
+    """续执行前核对：已写入文件必须保持写后指纹，其余文件仍匹配审批基线。"""
 
-    changed_keys: set[tuple[str | None, str]] = set()
+    scope = ProjectScope.from_session(session)
+    expected_by_label = dict(report.write_fingerprints) if report is not None else {}
+    changed_labels: set[str] = set()
     if report is not None:
+        changed_labels.update(report.changed_paths)
         for project_id, paths in report.project_changed_paths.items():
             owner = None if project_id == "primary" else project_id
             for path in paths:
-                changed_keys.add((owner, _norm_relative(path)))
-        if not snapshot.planned_changes:
-            for label in report.changed_paths:
-                changed_keys.add((None, _norm_relative(label)))
-    return _changed_basis(session, snapshot, changed_keys)
+                changed_labels.add(_label(owner, _norm_relative(path)))
+    changes: list[str] = []
+    for item in snapshot.files:
+        root = scope.root_for_project(item.project_id) or session.workspace
+        label = _label(item.project_id, item.path)
+        if label in expected_by_label:
+            current = _fingerprints(root, [item.path], item.project_id)
+            if (len(current) != 1 or current[0].state != "present"
+                    or current[0].sha256 != expected_by_label[label]):
+                changes.append(
+                    f"已确认写入文件「{label}」在继续前发生变化或无法核对。"
+                )
+            continue
+        if label in changed_labels:
+            # 本命令已经观察到变化但尚未确认写入结果的文件交给只读核对判定。
+            continue
+        current = _fingerprints(root, [item.path], item.project_id)
+        if len(current) == 1 and (item != current[0] or current[0].state == "unverified"):
+            changes.append(
+                f"审批依据文件「{label}」已变化或无法核对。"
+            )
+    return changes
 
 
 def _changed_basis(
@@ -315,13 +351,17 @@ def audit_implementation(
     reported_paths: Iterable[str] = (),
     interrupted: bool = False,
     confirmed_paths: Iterable[str] = (),
+    requirement_outcomes: Iterable[RequirementOutcome] = (),
 ) -> ImplementationReport:
-    """对照真实前后指纹及本命令工具记录；保留不确定副作用，供只读恢复核查。"""
+    """对照前后指纹、写入事件和经核验的只读证据，区分完成、未知与外部变化。"""
     scope = ProjectScope.from_session(session)
     confirmed = set(confirmed_paths)
     planned = {
         (item.project_id, item.path) for item in snapshot.planned_changes
     } or {(None, path) for path in snapshot.planned_paths}
+    label_by_key = {
+        key: _label(*key) for key in planned
+    }
     before = {(item.project_id, item.path): item for item in snapshot.files}
     grouped: dict[str | None, list[str]] = {}
     for project_id, path in before:
@@ -331,23 +371,14 @@ def audit_implementation(
         root = scope.root_for_project(project_id) or session.workspace
         for item in _fingerprints(root, paths, project_id):
             current[(project_id, item.path)] = item
-    changed, unchanged, outside, unverified = set(), set(), set(), set()
-    changed_keys: set[tuple[str | None, str]] = set()
-    for key, old in before.items():
-        new = current[key]
-        label = _label(*key)
-        if old.state == "unverified" or new.state == "unverified":
-            unverified.add(label)
-        elif old != new:
-            (changed if key in planned else outside).add(label)
-            if key in planned:
-                changed_keys.add(key)
-        elif key in planned:
-            unchanged.add(label)
 
-    operations: dict[tuple[str | None, str], dict[str, Any]] = {}
-    last_finished: dict[tuple[str | None, str], str | None] = {}
-    for event in session.events:
+    changed, unchanged, outside, unverified = set(), set(), set(), set()
+    unattributed, blocked = set(), set()
+    changed_keys: set[tuple[str | None, str]] = set()
+    write_fingerprints: dict[str, str] = {}
+
+    operations: dict[Any, dict[str, Any]] = {}
+    for index, event in enumerate(session.events):
         data = event.data
         if (event.command_id != command_id
                 or event.type.value not in {"tool_started", "tool_finished"}
@@ -363,29 +394,175 @@ def audit_implementation(
             else f"{project_id}:{raw_path}" if project_id and raw_path
             else raw_path or "未记录路径的写操作"
         )
-        if key_value not in planned:
+        if key_value is not None and key_value not in planned:
             outside.add(label)
         if path is None:
             unverified.add(label)
-        key = (event.correlation_id, str(data.get("tool_use_id") or event.id))
-        item = operations.setdefault(key, {"path": label, "key": key_value, "finished": False})
+        correlation = event.correlation_id
+        tool_id = str(data.get("tool_use_id") or event.id)
+        op_key = (correlation, tool_id)
+        item = operations.setdefault(op_key, {
+            "path": label, "key": key_value, "finished": False,
+            "is_error": None, "sha": None, "started_idx": index,
+            "activity_idx": index, "scope_violation": False, "event_ids": [],
+        })
+        item["event_ids"].append(event.id)
+        item["activity_idx"] = max(item["activity_idx"], index)
+        if data.get("scope_violation"):
+            item["scope_violation"] = True
         if event.type.value == "tool_finished":
-            item.update(finished=True, is_error=data.get("is_error", True),
-                        sha256=data.get("content_sha256"))
-            if key_value is not None:
-                last_finished[key_value] = data.get("content_sha256")
+            item.update(
+                finished=True, is_error=bool(data.get("is_error", True)),
+                sha=data.get("content_sha256"),
+            )
+
+    keys_with_ops: dict[tuple[str | None, str], list[dict[str, Any]]] = {}
     for item in operations.values():
-        if not item["finished"] or item.get("is_error"):
-            if item["path"] in confirmed and item.get("key") in changed_keys:
-                # 只读恢复已核对文件内容与方案要求，确认此前的未知写入结果。
-                continue
+        key = item.get("key")
+        if key is not None:
+            keys_with_ops.setdefault(key, []).append(item)
+
+    # 先按前后指纹判定计划内文件变化，再结合本命令的写入事件归属写入来源。
+    for key, old in before.items():
+        new = current[key]
+        label = _label(*key)
+        if old.state == "unverified" or new.state == "unverified":
+            unverified.add(label)
+            continue
+        if old != new:
+            if key in planned:
+                changed.add(label)
+                changed_keys.add(key)
+            else:
+                outside.add(label)
+        elif key in planned:
+            unchanged.add(label)
+
+    verification: list[FileVerification] = []
+    for key in planned:
+        label = label_by_key[key]
+        old = before.get(key)
+        new = current.get(key)
+        key_ops = keys_with_ops.get(key, [])
+        if old is None or new is None:
+            continue
+        finished_ok = [
+            item for item in key_ops if item["finished"] and not item["is_error"]
+        ]
+        last_success = (
+            max(finished_ok, key=lambda item: item["activity_idx"])
+            if finished_ok else None
+        )
+        unresolved_after_success = bool(
+            last_success and any(
+                item["activity_idx"] > last_success["activity_idx"]
+                and not item["scope_violation"]
+                and (not item["finished"] or item["is_error"])
+                for item in key_ops
+            )
+        )
+        violation_after_success = bool(
+            last_success and any(
+                item["activity_idx"] > last_success["activity_idx"]
+                and item["scope_violation"]
+                for item in key_ops
+            )
+        )
+        if old.state != "unverified" and new.state != "unverified" and old == new:
+            if any(item["scope_violation"] for item in key_ops):
+                blocked.add(label)
+            elif any(not item["finished"] or item["is_error"] for item in key_ops):
+                unverified.add(label)
+            elif last_success is not None and (
+                not last_success["sha"] or last_success["sha"] != new.sha256
+            ):
+                unverified.add(label)
+            verification.append(FileVerification(
+                project_id=key[0], path=key[1], status="unchanged",
+                observed_sha256=new.sha256,
+            ))
+            continue
+        if key not in changed_keys:
+            continue
+        attributed = bool(
+            last_success is not None
+            and new.sha256
+            and last_success["sha"] == new.sha256
+            and not unresolved_after_success
+        )
+        if attributed:
+            write_fingerprints[label] = new.sha256
+            write_event_ids = tuple(last_success["event_ids"])
+            if violation_after_success:
+                blocked.add(label)
+            verification.append(FileVerification(
+                project_id=key[0], path=key[1], status="written",
+                observed_sha256=new.sha256, write_sha256=new.sha256,
+                evidence_event_ids=write_event_ids,
+                reason="已有完成写入事件且当前内容指纹一致。",
+            ))
+            continue
+        if not key_ops:
+            unattributed.add(label)
+            verification.append(FileVerification(
+                project_id=key[0], path=key[1], status="external_change",
+                observed_sha256=new.sha256,
+                reason="文件发生变化但没有本命令的写入事件。",
+            ))
+        else:
+            unverified.add(label)
+            verification.append(FileVerification(
+                project_id=key[0], path=key[1], status="unknown",
+                observed_sha256=new.sha256,
+                write_sha256=last_success["sha"] if last_success else None,
+                evidence_event_ids=tuple(
+                    event_id for item in key_ops for event_id in item["event_ids"]
+                ),
+                reason="写入事件未完成、失败或写后指纹与当前内容不一致。",
+            ))
+
+    # 未知写入只有在调用方提供经只读证据核验过的标签时才可解除。
+    for label in list(confirmed):
+        key = next((item for item, text in label_by_key.items() if text == label), None)
+        if key is None or key not in planned:
+            continue
+        if key not in keys_with_ops:
+            continue
+        new = current.get(key)
+        if new is None or new.state != "present" or not new.sha256:
+            continue
+        if key not in changed_keys:
+            continue
+        unverified.discard(label)
+        unattributed.discard(label)
+        changed.add(label)
+        unchanged.discard(label)
+        changed_keys.add(key)
+        write_fingerprints[label] = new.sha256
+        replaced = False
+        for position, entry in enumerate(verification):
+            if entry.project_id == key[0] and entry.path == key[1]:
+                verification[position] = FileVerification(
+                    project_id=key[0], path=key[1], status="written",
+                    observed_sha256=new.sha256, write_sha256=new.sha256,
+                    evidence_event_ids=entry.evidence_event_ids,
+                    reason="只读恢复已读取当前内容并确认需求落实。",
+                )
+                replaced = True
+                break
+        if not replaced:
+            verification.append(FileVerification(
+                project_id=key[0], path=key[1], status="written",
+                observed_sha256=new.sha256, write_sha256=new.sha256,
+                reason="只读恢复已读取当前内容并确认需求落实。",
+            ))
+
+    # 未授权路径、无法归属路径和未知写入不能被只读确认消除。
+    for item in operations.values():
+        if item["key"] is None:
             unverified.add(item["path"])
-    # 同一文件多次正常修改只核对最后一次完成指纹，避免旧写入被误判为漂移。
-    for key_value, sha256 in last_finished.items():
-        new = current.get(key_value)
-        if new is not None and (not sha256 or new.sha256 != sha256):
-            if _label(*key_value) not in confirmed:
-                unverified.add(_label(*key_value))
+        elif item["key"] not in planned:
+            outside.add(item["path"])
 
     reported_only = set()
     for reference in reported_paths:
@@ -406,6 +583,7 @@ def audit_implementation(
             reported_only.add(reference)
         elif (owner, path) not in changed_keys:
             reported_only.add(_label(owner, path))
+
     by_project: dict[str, list[str]] = {}
     for project_id, relative in changed_keys:
         by_project.setdefault(project_id or "primary", []).append(relative)
@@ -417,6 +595,7 @@ def audit_implementation(
     partial = bool(
         unchanged
         or unverified
+        or unattributed
         or outside
         or reported_only
         or (
@@ -425,6 +604,39 @@ def audit_implementation(
             and bool(changed)
         )
     )
+    state_by_label: dict[str, str] = {}
+    for key in planned:
+        label = label_by_key[key]
+        if label in outside:
+            state_by_label[label] = "out_of_scope"
+        elif label in unattributed:
+            state_by_label[label] = "external_change"
+        elif label in unverified:
+            state_by_label[label] = "unknown"
+        elif label in write_fingerprints:
+            state_by_label[label] = "written"
+        elif label in unchanged:
+            state_by_label[label] = "unchanged"
+        else:
+            state_by_label[label] = "unknown"
+    final_requirements: list[RequirementOutcome] = []
+    for outcome in requirement_outcomes:
+        label = _label(outcome.project_id, outcome.path) if outcome.project_id else outcome.path
+        state = state_by_label.get(label, "unknown")
+        status, reason = outcome.status, outcome.reason
+        if status == "satisfied" and state != "written":
+            status = "uncertain"
+            reason = reason or f"文件写入状态为 {state}，不能确认需求已落实。"
+        elif status == "already_satisfied" and state != "unchanged":
+            status = "uncertain"
+            reason = reason or f"文件状态为 {state}，不能确认原代码已满足。"
+        elif status == "partial" and state in {"external_change", "out_of_scope"}:
+            status = "uncertain"
+            reason = reason or "文件存在外部变化或范围外操作，无法确认部分落实。"
+        final_requirements.append(outcome.model_copy(update={
+            "status": status, "reason": reason,
+        }))
+
     return ImplementationReport(
         snapshot_id=snapshot.id,
         command_id=command_id,
@@ -432,8 +644,13 @@ def audit_implementation(
         unchanged_paths=tuple(sorted(unchanged)),
         out_of_scope_paths=tuple(sorted(outside)),
         unverified_paths=tuple(sorted(unverified)),
+        unattributed_paths=tuple(sorted(unattributed)),
+        blocked_write_paths=tuple(sorted(blocked)),
         reported_only_paths=tuple(sorted(reported_only)),
         interrupted=interrupted,
+        write_fingerprints=dict(write_fingerprints),
+        verification=tuple(verification),
+        requirements=tuple(final_requirements),
         project_changed_paths={
             project: tuple(sorted(paths)) for project, paths in by_project.items()
         },
@@ -446,6 +663,118 @@ def audit_implementation(
             ),
         ),
     )
+
+
+def _strip_location(reference: str) -> str:
+    return re.sub(r":[1-9][0-9]*(?:-[1-9][0-9]*)?$", "", reference.strip())
+
+
+def _model_references_path(
+    decision: Any, scope: ProjectScope, root: str, project_id: str | None, relative: str,
+) -> bool:
+    references: list[str] = []
+    references.extend(
+        item for item in (getattr(decision, "changed_files", None) or [])
+        if isinstance(item, str)
+    )
+    for item in getattr(decision, "evidence", None) or []:
+        path = getattr(item, "path", None)
+        if isinstance(path, str) and path:
+            references.append(path)
+    assessment = getattr(decision, "assessment", None)
+    if assessment is not None:
+        for item in getattr(assessment, "evidence", None) or []:
+            reference = getattr(item, "reference", None)
+            if isinstance(reference, str) and reference:
+                references.append(_strip_location(reference))
+    target = _norm_relative(relative)
+    for reference in references:
+        raw = reference.strip().replace("\\", "/")
+        prefix, separator, suffix = raw.partition(":")
+        if (separator and prefix and scope.entry_for_project(prefix)
+                and not re.match(r"^[A-Za-z]:/", raw)):
+            if prefix != project_id:
+                continue
+            raw = suffix
+        normalized = normalized_path(root, _strip_location(raw))
+        if normalized is not None and _norm_relative(normalized) == target:
+            return True
+    return False
+
+
+def reconciliation_confirmed_paths(
+    session: AgentSession,
+    snapshot: ApprovalSnapshot,
+    command_id: str,
+    decision: Any,
+    previous_report: ImplementationReport | None,
+) -> tuple[str, ...]:
+    """只读核对后按逐文件证据确认未知写入：需写事件、写后成功读取、当前指纹和结论引用。"""
+
+    if previous_report is None or decision is None:
+        return ()
+    status = getattr(decision.status, "value", decision.status)
+    approval = getattr(decision, "approval", None)
+    scope_value = getattr(approval, "scope", None)
+    scope_value = getattr(scope_value, "value", scope_value)
+    if status not in {"completed", "approval_required"}:
+        return ()
+    if status == "approval_required" and scope_value != "verify":
+        return ()
+    scope = ProjectScope.from_session(session)
+    planned = {
+        (item.project_id, item.path) for item in snapshot.planned_changes
+    } or {(None, path) for path in snapshot.planned_paths}
+    label_to_key = {_label(*key): key for key in planned}
+    events = list(session.events)
+    confirmed: list[str] = []
+    for label in previous_report.unverified_paths:
+        key = label_to_key.get(label)
+        if key is None:
+            continue
+        project_id, relative = key
+        root = scope.root_for_project(project_id) or session.workspace
+        write_indices: list[int] = []
+        for index, event in enumerate(events):
+            data = event.data
+            if (event.command_id != command_id
+                    or event.type.value not in {"tool_started", "tool_finished"}
+                    or str(data.get("tool_name", "")).casefold() not in {"write", "edit"}):
+                continue
+            event_project = data.get("project_id")
+            event_root = scope.root_for_project(event_project) or session.workspace
+            event_path = normalized_path(event_root, str(data.get("path") or ""))
+            if (event_project, event_path) == key:
+                write_indices.append(index)
+        if not write_indices:
+            continue
+        last_write = max(write_indices)
+        fingerprint = _fingerprints(root, [relative], project_id)
+        if len(fingerprint) != 1 or fingerprint[0].state != "present":
+            continue
+        current_sha = fingerprint[0].sha256
+        if not current_sha:
+            continue
+        read_evidence = []
+        for index in range(last_write + 1, len(events)):
+            event = events[index]
+            data = event.data
+            if (event.type.value != "tool_finished"
+                    or str(data.get("tool_name", "")).casefold() != "read"
+                    or data.get("is_error", True)
+                    or data.get("content_sha256") != current_sha):
+                continue
+            event_project = data.get("project_id")
+            event_root = scope.root_for_project(event_project) or session.workspace
+            event_path = normalized_path(event_root, str(data.get("path") or ""))
+            if (event_project, event_path) == key:
+                read_evidence.append(event.id)
+        if not read_evidence:
+            continue
+        if not _model_references_path(decision, scope, root, project_id, relative):
+            continue
+        confirmed.append(label)
+    return tuple(sorted(confirmed))
 
 
 def report_text(report: ImplementationReport) -> str:

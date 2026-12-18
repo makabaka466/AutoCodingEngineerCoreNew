@@ -15,6 +15,13 @@ Use this method only in implement mode.
    remaining risks; the host appends the detailed execution audit, so do not repeat the approved
    proposal. When executable validation is warranted, request verify approval rather than claiming
    it ran.
+7. A changed file does not prove a requirement is implemented. Before returning completed or
+   asking for verify approval, return `implementation_review.requirements` for every approved
+   `change_id`: status `pending`, `partial`, `satisfied`, `already_satisfied`, or `uncertain`.
+   `satisfied`, `partial`, and `already_satisfied` require `evidence_paths` to files actually Read
+   in this turn whose content matches the current file. Use `already_satisfied` only when the
+   unchanged original code already meets that requirement; use `partial` with concrete `remaining`
+   work when only part of the requirement is done.
 
 If new evidence requires a material change to the approved design, additional files, or broader
 impact, stop before expanding the edit and return a new `approval_required` modify proposal for the

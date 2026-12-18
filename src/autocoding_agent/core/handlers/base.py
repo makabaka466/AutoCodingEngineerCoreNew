@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from autocoding_agent.core.policies import ExecutionPolicy
-from autocoding_agent.model.approval.snapshot import ApprovalSnapshot
+from autocoding_agent.model.approval.snapshot import ApprovalSnapshot, ApprovedChange
 from autocoding_agent.model.conversation.message import ChatMessage
 from autocoding_agent.model.runtime.activity import RuntimeActivity
 from autocoding_agent.model.runtime.result import RuntimeResult
@@ -35,6 +35,7 @@ class HandlerContext:
     attachment_paths: tuple[str, ...] = ()
     new_session_id: str | None = None
     approved_execution: ApprovalSnapshot | None = None
+    writable_changes: tuple[ApprovedChange, ...] | None = None
     model_override: str | None = None
     model_call_offset: int = 0
     cost_offset_usd: float = 0
@@ -78,6 +79,7 @@ class StateHandler:
                 allowed_rules += list(approved_write_rules(
                     context.approved_execution, context.workspace,
                     context.project_roots or {},
+                    only_changes=context.writable_changes,
                 ))
         turn = RuntimeTurn(
             session_id=context.session_id,

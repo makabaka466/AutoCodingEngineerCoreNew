@@ -33,6 +33,7 @@ def response_schema(response_model: type[BaseModel], mode: AgentMode, *, compact
         if response_model is AgentDecision:
             if mode != AgentMode.IMPLEMENT:
                 properties.pop("changed_files")
+                properties.pop("implementation_review", None)
             if mode != AgentMode.INSPECT:
                 for field in ("queries", "hermes_skill", "image_review"):
                     properties.pop(field)

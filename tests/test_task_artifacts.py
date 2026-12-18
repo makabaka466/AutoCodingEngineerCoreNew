@@ -27,7 +27,9 @@ from autocoding_agent.core.models import (
     ChangeProposal,
     EventType,
     Evidence,
+    ImplementationReview,
     ProposedChange,
+    RequirementReview,
     RuntimeResult,
     RuntimeTurn,
 )
@@ -119,7 +121,8 @@ class EditingRuntime:
         run_id: str,
         event_sink: Callable[[RuntimeActivity], None],
     ) -> RuntimeResult:
-        if self.turns == 0:
+        result = self.run(turn)
+        if self.turns == 1:
             event_sink(
                 RuntimeActivity(
                     run_id=run_id,
@@ -145,6 +148,43 @@ class EditingRuntime:
                 RuntimeActivity(
                     run_id=run_id,
                     kind=RuntimeEventKind.TOOL_STARTED,
+                    summary="Claude Code started Edit.",
+                    tool_name="Edit",
+                    tool_use_id="edit-1",
+                    data={"path": "service.py"},
+                )
+            )
+            event_sink(
+                RuntimeActivity(
+                    run_id=run_id,
+                    kind=RuntimeEventKind.TOOL_FINISHED,
+                    summary="Claude Code finished Edit.",
+                    tool_name="Edit",
+                    tool_use_id="edit-1",
+                    data={"path": "service.py", "is_error": False},
+                )
+            )
+            for kind in (RuntimeEventKind.TOOL_STARTED, RuntimeEventKind.TOOL_FINISHED):
+                event_sink(
+                    RuntimeActivity(
+                        run_id=run_id,
+                        kind=kind,
+                        summary="Claude Code Read.",
+                        tool_name="Read",
+                        tool_use_id="read-2",
+                        data={"path": "service.py", "is_error": False},
+                    )
+                )
+            result.decision.implementation_review = ImplementationReview(requirements=[
+                RequirementReview(
+                    change_id="R1", status="satisfied",
+                    evidence_paths=["service.py"],
+                )
+            ])
+            event_sink(
+                RuntimeActivity(
+                    run_id=run_id,
+                    kind=RuntimeEventKind.TOOL_STARTED,
                     summary="Claude Code started Bash.",
                     tool_name="Bash",
                     tool_use_id="bash-1",
@@ -161,7 +201,7 @@ class EditingRuntime:
                     data={"command": "python -m pytest -q", "is_error": False},
                 )
             )
-        return self.run(turn)
+        return result
 
 
 def test_artifact_store_is_atomic_hashed_and_redacted(tmp_path: Path) -> None:
